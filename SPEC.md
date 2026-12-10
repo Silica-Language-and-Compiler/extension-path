@@ -28,7 +28,7 @@
 `extension-path` gives Silica programs the operating-system path tools the language does not have yet:
 
 - **`path`**: pure manipulation of path strings (join, basename, dirname, extension, normalize, components). No effects, no file-system access, usable anywhere.
-- **`path_fs`** and **`dangerous_path_fs`**: questions about the file system: the contents of a directory, a file's or directory's metadata (kind, permissions, size, owner, times, inode, link target), whether a path exists, the real path, the current directory, the home directory, and user and group names. These go through a small C wrapper, because Silica has no built-in for reading directories or file metadata (Silica §5.2.4 is not implemented).
+- **`path_fs`** and **`dangerous_path_fs`**: questions about the file system: the contents of a directory, a file's or directory's metadata (kind, permissions, size, owner, times, inode, link target), whether a path exists, the real path, the current directory, the home directory, user and group names, and two facts about the process's surroundings that a file-listing tool needs: whether standard output is a terminal and how wide it is, and the local time zone's offset from UTC at given times. These go through a small C wrapper, because Silica has no built-in for reading directories or file metadata (Silica §5.2.4 is not implemented).
 
 ### 1.2 Design Principles
 
@@ -58,16 +58,20 @@ silica install path              # the latest release, into ./ext/path/ (the CLI
 silica install path -v v0.1.0    # a given release
 ```
 
-#### 1.4.2 Linking the C wrapper (required for `dangerous_path_fs`)
+#### 1.4.2 The C wrapper
 
-The CLI makes a project's own `dangerous_exposure_source/` visible to the compiler, but not one inside `ext/` (FFI §14.1 allows library-rooted sidecars; the CLI does not yet mirror them). Until it does, add one link in the project root:
+The C wrapper and its sidecar install with the modules, into `ext/path/dangerous_exposure_source/path/`. The `silica` CLI finds an installed extension's `dangerous_exposure_source/` in `ext/` by itself (FFI §14.1: a library keeps its sidecars beside its modules), builds `libsilica_path.a` from the C file and links it in. There is nothing to set up: `silica install path`, then `use dangerous_path_fs;`.
+
+A file of the same path in the project's own `dangerous_exposure_source/` takes the place of the extension's, for example a patched `silica_path.c`.
+
+A `silica` CLI from before it looked in `ext/` fails with `E4030 sidecar file not found: dangerous_exposure_source/path/silica_path_wrapper.meta`. Run `silica update`, or with that CLI add one link in the project root:
 
 ```bash
 mkdir -p dangerous_exposure_source
 ln -s ../ext/path/dangerous_exposure_source/path dangerous_exposure_source/path
 ```
 
-Without it the build fails with `E4030 sidecar file not found: dangerous_exposure_source/path/silica_path_wrapper.meta`. Programs that use only `path` need no link.
+Programs that use only `path` need neither.
 
 #### 1.4.3 Module Resolution
 
@@ -128,6 +132,10 @@ The client side of the file-system queries: send a request to the worker, and de
 | `entries/1` | `fn entries(body: string) -> List[Entry, mem(normal)]` (§3.4) |
 | `entry/1` | `fn entry(body: string) -> Entry` |
 | `text/1` | `fn text(body: string) -> string` |
+| `number/1` | `fn number(body: string) -> int64` |
+| `numbers/1` | `fn numbers(body: string) -> List[int64, mem(normal)]` |
+| `decimal/1` | `fn decimal(n: int64) -> string` |
+| `times_arg/1` | `fn times_arg(times: List[int64, mem(normal)]) -> string` |
 | `mode_string/2` | `fn mode_string(kind: atom, mode: int64) -> string` |
 | `kind_letter/1` | `fn kind_letter(kind: atom) -> string` |
 | `is_hidden/1` | `fn is_hidden(name: string) -> boolean` |
@@ -189,6 +197,12 @@ path_fs@request(op, reply_to, id, arg)   // sends (:path_request, op, reply_to, 
 | `:home` | unused (`""`) | 1 | `$HOME`, or the current user's home directory | `text/1` |
 | `:user_name` | a uid in decimal | 1 | the login name, `""` when there is none | `text/1` |
 | `:group_name` | a gid in decimal | 1 | the group name, `""` when there is none | `text/1` |
+| `:terminal` | a file descriptor in decimal (`""` means 1, standard output) | 1 when it is a terminal, 0 when not | the width in columns: the terminal's window size, else `$COLUMNS` when it is a positive number, else 0 | `number/1` |
+| `:utc_offsets` | times, in seconds since the Unix epoch, in decimal, separated by spaces (`times_arg/1`) | the number of times | one number per time, in order: the local time zone's offset from UTC at that time, in seconds east of UTC, daylight saving time included (`tm_gmtoff`) | `numbers/1` |
+
+`:user_name` and `:group_name` take their id, and `:utc_offsets` its times, as decimal text: build it with `decimal/1` and `times_arg/1` (Silica has no `int_to_string` yet). A malformed number is answered with `ok: false` and `EINVAL`.
+
+The local time of a file's `modified` time is `modified + offset`, with the offset `:utc_offsets` gives for that time. Ask once for every time you will show, in one request: offsets change at daylight-saving transitions, so one offset for a whole folder can be an hour off. The time zone is the process's (`TZ`, else the system's).
 
 Any other atom is answered with `ok: false`, `op: :unknown`.
 
@@ -248,7 +262,7 @@ An entry that vanished between `readdir` and `lstat`, or that could not be exami
 
 ### 3.5 Wire Format
 
-For reference; use the decoders rather than parsing it yourself. A reply is a run of fields, each `<decimal length>:<bytes>`. The header has six fields: `id op tag value error_code error_text` (op as its number, tag 0 ok, 1 error). The payload follows: one field per name for `:list`; 15 fields per entry, in the order of §3.4, with `kind` as one letter (`f d l p s c b u`), for `:list_info`, `:info` and `:info_follow`; one field for the text ops; nothing for `:exists`.
+For reference; use the decoders rather than parsing it yourself. A reply is a run of fields, each `<decimal length>:<bytes>`. The header has six fields: `id op tag value error_code error_text` (op as its number, tag 0 ok, 1 error). The payload follows: one field per name for `:list`; 15 fields per entry, in the order of §3.4, with `kind` as one letter (`f d l p s c b u`), for `:list_info`, `:info` and `:info_follow`; one field for the text ops; one decimal field for `:terminal`; one decimal field per time for `:utc_offsets`; nothing for `:exists`.
 
 ---
 
@@ -395,7 +409,39 @@ fn text(body: string) -> string
 
 The single field of a `:real_path`, `:read_link`, `:cwd`, `:home`, `:user_name` or `:group_name` body. An empty body gives `""`.
 
-#### 4.2.7 `path_fs@mode_string/2`
+#### 4.2.7 `path_fs@number/1`
+
+```silica
+fn number(body: string) -> int64
+```
+
+The single decimal field of a `:terminal` body: the terminal's width in columns, 0 when it is not known. An empty body gives 0. Whether the descriptor is a terminal is the reply's `value`.
+
+#### 4.2.8 `path_fs@numbers/1`
+
+```silica
+fn numbers(body: string) -> List[int64, mem(normal)]
+```
+
+The decimal fields of a `:utc_offsets` body, in the order of the times asked about. It stops at the first malformed field. An empty body gives `[]`.
+
+#### 4.2.9 `path_fs@decimal/1`
+
+```silica
+fn decimal(n: int64) -> string
+```
+
+`n` in decimal, with a leading `-` when it is negative: `0` → `"0"`, `-42` → `"-42"`. The argument of `:user_name` and `:group_name`. The most negative `int64` gives `"0"`. Cannot fail.
+
+#### 4.2.10 `path_fs@times_arg/1`
+
+```silica
+fn times_arg(times: List[int64, mem(normal)]) -> string
+```
+
+The argument of `:utc_offsets` for these times: each one in decimal, each preceded by a space. `[0, 1700000000]` → `" 0 1700000000"`; `[]` → `""` (which asks for no offsets). Cannot fail.
+
+#### 4.2.11 `path_fs@mode_string/2`
 
 ```silica
 fn mode_string(kind: atom, mode: int64) -> string
@@ -403,7 +449,7 @@ fn mode_string(kind: atom, mode: int64) -> string
 
 The ten letters `ls -l` shows: the kind letter (`kind_letter/1`), then `rwx` for owner, group and other. Setuid and setgid show as `s` (or `S` without execute), and sticky as `t` (or `T`). `(:dir, 493)` → `"drwxr-xr-x"`; `(:file, 2541)` → `"-rwsr-xr-x"`; `(:dir, 1023)` → `"drwxrwxrwt"`.
 
-#### 4.2.8 `path_fs@kind_letter/1`
+#### 4.2.12 `path_fs@kind_letter/1`
 
 ```silica
 fn kind_letter(kind: atom) -> string
@@ -411,7 +457,7 @@ fn kind_letter(kind: atom) -> string
 
 `-` for `:file`, `d` for `:dir`, `l` for `:symlink`, `p` for `:fifo`, `s` for `:socket`, `c` for `:char_device`, `b` for `:block_device`, and `?` for anything else.
 
-#### 4.2.9 `path_fs@is_hidden/1`
+#### 4.2.13 `path_fs@is_hidden/1`
 
 ```silica
 fn is_hidden(name: string) -> boolean
@@ -619,6 +665,7 @@ Every export in §2, every op in §3.2 and the shapes in §3.3 and §3.4 are sta
 
 | Version | Change |
 |---------|--------|
+| 0.2.0 | Ops `:terminal` (is a descriptor a terminal, and its width) and `:utc_offsets` (the local time zone's offset at given times), §3.2; `path_fs@number/1`, `numbers/1`, `decimal/1` and `times_arg/1`, §4.2.7–§4.2.10. Earlier exports and ops are unchanged. The C wrapper no longer needs a link in the project (§1.4.2) |
 | 0.1.0 | First release: `path` (§4.1), `path_fs` (§4.2) and the worker `dangerous_path_fs` (§4.3) with ops `:list :list_info :info :info_follow :exists :real_path :read_link :cwd :home :user_name :group_name` |
 
 ---
@@ -649,5 +696,9 @@ path_fs@names(body)           // :list                    §4.2.3
 path_fs@entries(body)         // :list_info               §4.2.4
 path_fs@entry(body)           // :info, :info_follow      §4.2.5
 path_fs@text(body)            // :real_path :read_link :cwd :home :user_name :group_name   §4.2.6
-path_fs@mode_string(kind, mode)   // "drwxr-xr-x"         §4.2.7
+path_fs@number(body)          // :terminal, columns       §4.2.7
+path_fs@numbers(body)         // :utc_offsets             §4.2.8
+path_fs@decimal(n)            // arg of :user_name :group_name   §4.2.9
+path_fs@times_arg(times)      // arg of :utc_offsets      §4.2.10
+path_fs@mode_string(kind, mode)   // "drwxr-xr-x"         §4.2.11
 ```

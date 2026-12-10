@@ -25,6 +25,8 @@ fn op_code(op: atom) -> int64 {
         :home -> 9;
         :user_name -> 10;
         :group_name -> 11;
+        :terminal -> 12;
+        :utc_offsets -> 13;
         _: atom -> 0
     }
 }

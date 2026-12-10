@@ -7,10 +7,9 @@
 // '.' are left out unless -a is given. It exits 2 (the status of :ok) when the folder was listed,
 // and 1 when it could not be read.
 //
-// SETUP after `silica install path` (SPEC.md §1.4): this folder holds the link
-//     dangerous_exposure_source/path -> ../ext/path/dangerous_exposure_source/path
-// so the build finds the extension's C wrapper. The program's module name starts with
-// dangerous_ because it uses a dangerous_* module (SPEC.md §5.2).
+// SETUP: `silica install path`. The CLI finds the extension's C wrapper in ext/path/ (SPEC.md
+// §1.4.2). The program's module name starts with dangerous_ because it uses a dangerous_*
+// module (SPEC.md §5.2).
 module dangerous_ls;
 
 use path;
