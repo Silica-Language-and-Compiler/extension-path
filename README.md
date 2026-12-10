@@ -46,10 +46,10 @@ For the file system, spawn the worker once, ask with `path_fs@request`, and re-c
 
 ```bash
 silica test src                  # path_test, path_fs_test (pure), dangerous_path_fs_test (real worker)
-tools/package.sh                 # dist/extension-path.zip, as the release builds it
+tools/package.sh                 # dist/path.zip, as the release builds it
 
 cd examples/ls                   # try the zip the way a user would
-silica install ../../dist/extension-path.zip
+silica install ../../dist/path.zip
 silica run . -- -a /usr/bin      # exits 2 (:ok) when the folder was listed
 ```
 
@@ -62,7 +62,7 @@ compiler. The compiler prints warning W4001 for each FFI binding; that is expect
 Every merge into `main` that passes the tests is released by the
 [Build and release](.github/workflows/release.yml) workflow, as `vX.Y.Z`:
 
-- **`extension-path.zip`**: the modules of `src/` (keeping their paths, without tests), the C
+- **`path.zip`**: the modules of `src/` (keeping their paths, without tests), the C
   wrapper and its sidecar, `SPEC.md`, `silica.bom` with the release version written in, and the
   files in `[release].include`. `silica install path` downloads it into a project's `ext/<name>/`,
   without the `extension-` prefix (`ext/path/`).

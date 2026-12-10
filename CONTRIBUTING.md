@@ -41,7 +41,7 @@ pull request descriptions must be in your own words.
    - `tools/package.sh`: packaging, which also checks that every exported module is described
      in `SPEC.md`.
    - Every program under `examples/`, run against the packaged zip
-     (`silica install ../../dist/extension-path.zip`, then `silica run .`, which must exit 2).
+     (`silica install ../../dist/path.zip`, then `silica run .`, which must exit 2).
 
    CI runs the same steps on macOS (Apple Silicon), Linux on AArch64 and Linux on x86-64. A
    change is not finished until it passes on all three.
