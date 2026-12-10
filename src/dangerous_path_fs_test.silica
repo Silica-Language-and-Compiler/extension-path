@@ -6,7 +6,7 @@
 // The test asks, in order: :cwd, :list "/", :list_info "/", :info "/usr", :exists on "/usr" and
 // on a missing path, :list on a missing folder (an error), :real_path ".", an unknown op,
 // :user_name "0", :info_follow "/usr", :terminal "1", :utc_offsets for two times and
-// :utc_offsets with a malformed time (an error). Each reply is checked in its handler; the last one ends the program.
+// :utc_offsets with a malformed time (an error); then :stat and the ops after it. Each reply is checked in its handler; the last one ends the program.
 module dangerous_path_fs_test;
 
 use path_fs;
@@ -54,6 +54,55 @@ fn offsets_ok(xs: List[int64, mem(normal)], n: int64) -> boolean {
     }
 }
 
+// Whether a :list_kinds body has the name with the kind, from position pos on.
+fn has_kind(body: string, pos: int64, name: string, kind: atom) -> boolean {
+    e: { name: string, kind: atom, next: int64 } <- path_fs@kind_at(body, pos);
+    case e.next < 0 of {
+        true -> false;
+        false -> case e.name == name of {
+            true -> e.kind == kind;
+            false -> has_kind(body, e.next, name, kind)
+        }
+    }
+}
+
+fn has_stat(body: string, pos: int64, name: string, kind: atom) -> boolean {
+    e: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- path_fs@stat_at(body, pos);
+    case e.next < 0 of {
+        true -> false;
+        false -> case e.stat.name == name of {
+            true -> e.stat.kind == kind and e.stat.ino > 0;
+            false -> has_stat(body, e.next, name, kind)
+        }
+    }
+}
+
+// The replies to :stat and the ops after it.
+fn verify_stat(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }) -> boolean {
+    case r.id of {
+        15 -> {
+            s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(r.body);
+            check("stat", r.ok and r.op == :stat and s.kind == :dir and s.name == "/usr" and s.modified_ns > 1000000000000000000 and s.ino > 0 and contains(s.identity, ":") and s.error == "")
+        };
+        16 -> check("stat_follow", r.ok and path_fs@stat(r.body).kind == :dir);
+        17 -> check("stat missing", r.ok == false and path_fs@error_name(r.body) == "ENOENT");
+        18 -> {
+            first: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- path_fs@stat_at(r.body, 0);
+            second: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- path_fs@stat_at(r.body, first.next);
+            check("stat_both", r.ok and r.value == 2 and first.stat.identity == second.stat.identity and second.stat.kind == :dir)
+        };
+        19 -> check("list_stat", r.ok and r.op == :list_stat and path_fs@stat(r.body).name == "/" and has_stat(r.body, 0, "usr", :dir));
+        20 -> check("list_stat_follow", r.ok and has_stat(r.body, 0, "bin", :dir));
+        21 -> check("list_kinds", r.ok and r.value > 0 and contains(path_fs@identity(r.body), ":") and has_kind(r.body, path_fs@kinds_start(r.body), "usr", :dir));
+        22 -> check("list_kinds_follow", r.ok and has_kind(r.body, path_fs@kinds_start(r.body), "bin", :dir));
+        23 -> check("list_kinds on a file", r.ok == false and path_fs@error_name(r.body) == "ENOTDIR");
+        24 -> check("writable", r.ok and r.value == 1);
+        25 -> check("writable missing", r.ok == false and path_fs@error_name(r.body) == "ENOENT");
+        26 -> check("device", r.ok and path_fs@stat(r.body).kind == :char_device and path_fs@stat(r.body).rdev > 0);
+        _: int64 -> check("unexpected reply id", false)
+    }
+}
+
 // Checks one decoded reply; true when it is what request number id should answer.
 fn verify(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }) -> boolean {
     case r.id of {
@@ -77,7 +126,7 @@ fn verify(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: 
         12 -> check("terminal", r.ok and r.op == :terminal and (r.value == 0 or r.value == 1) and path_fs@number(r.body) >= 0);
         13 -> check("utc_offsets", r.ok and r.value == 2 and offsets_ok(path_fs@numbers(r.body), 0));
         14 -> check("utc_offsets malformed", r.ok == false and r.error_code > 0);
-        _: int64 -> check("unexpected reply id", false)
+        _: int64 -> verify_stat(r)
     }
 }
 
@@ -101,7 +150,7 @@ fn client(msg: (:path_reply, string), state: { replies: int64, good: boolean }) 
                 };
                 good: boolean <- state.good and ok_now;
                 replies: int64 <- state.replies + 1;
-                _: boolean <- case replies == 14 of {
+                _: boolean <- case replies == 26 of {
                     true -> finish(case good of { true -> 2; false -> 1 });
                     false -> true
                 }
@@ -141,6 +190,18 @@ fn main() -> int64 {
         times: List[int64, mem(normal)] <- [0, 1700000000];
         _: boolean <- path_fs@request(:utc_offsets, c, 13, path_fs@times_arg(times));
         _: boolean <- path_fs@request(:utc_offsets, c, 14, "12 noon");
+        _: boolean <- path_fs@request(:stat, c, 15, "/usr");
+        _: boolean <- path_fs@request(:stat_follow, c, 16, "/usr");
+        _: boolean <- path_fs@request(:stat, c, 17, "no-such-path");
+        _: boolean <- path_fs@request(:stat_both, c, 18, "/usr");
+        _: boolean <- path_fs@request(:list_stat, c, 19, "/");
+        _: boolean <- path_fs@request(:list_stat_follow, c, 20, "/");
+        _: boolean <- path_fs@request(:list_kinds, c, 21, "/");
+        _: boolean <- path_fs@request(:list_kinds_follow, c, 22, "/");
+        _: boolean <- path_fs@request(:list_kinds, c, 23, "/etc/passwd");
+        _: boolean <- path_fs@request(:writable, c, 24, "/dev/null");
+        _: boolean <- path_fs@request(:writable, c, 25, "no-such-path");
+        _: boolean <- path_fs@request(:stat, c, 26, "/dev/null");
         code: int64 <- wait_for_exit()
     produces
         pure code

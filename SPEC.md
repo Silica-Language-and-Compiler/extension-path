@@ -139,8 +139,16 @@ The client side of the file-system queries: send a request to the worker, and de
 | `mode_string/2` | `fn mode_string(kind: atom, mode: int64) -> string` |
 | `kind_letter/1` | `fn kind_letter(kind: atom) -> string` |
 | `is_hidden/1` | `fn is_hidden(name: string) -> boolean` |
+| `error_name/1` | `fn error_name(body: string) -> string` |
+| `stat/1` | `fn stat(body: string) -> Stat` (§3.6) |
+| `stats/1` | `fn stats(body: string) -> List[Stat, mem(normal)]` |
+| `stat_at/2` | `fn stat_at(body: string, pos: int64) -> { stat: Stat, next: int64 }` |
+| `identity/1` | `fn identity(body: string) -> string` |
+| `kinds/1` | `fn kinds(body: string) -> List[{ name: string, kind: atom }, mem(normal)]` |
+| `kinds_start/1` | `fn kinds_start(body: string) -> int64` |
+| `kind_at/2` | `fn kind_at(body: string, pos: int64) -> { name: string, kind: atom, next: int64 }` |
 
-`Reply` and `Entry` stand for the inline record types written out in §3.3 and §3.4. Silica has no type aliases (Silica §3.4.2): write the full inline type in your code.
+`Reply`, `Entry` and `Stat` stand for the inline record types written out in §3.3, §3.4 and §3.6. Silica has no type aliases (Silica §3.4.2): write the full inline type in your code.
 
 #### 2.3.3 Dependencies
 
@@ -199,6 +207,18 @@ path_fs@request(op, reply_to, id, arg)   // sends (:path_request, op, reply_to, 
 | `:group_name` | a gid in decimal | 1 | the group name, `""` when there is none | `text/1` |
 | `:terminal` | a file descriptor in decimal (`""` means 1, standard output) | 1 when it is a terminal, 0 when not | the width in columns: the terminal's window size, else `$COLUMNS` when it is a positive number, else 0 | `number/1` |
 | `:utc_offsets` | times, in seconds since the Unix epoch, in decimal, separated by spaces (`times_arg/1`) | the number of times | one number per time, in order: the local time zone's offset from UTC at that time, in seconds east of UTC, daylight saving time included (`tm_gmtoff`) | `numbers/1` |
+| `:stat` | path | 1 | the stat (§3.6) of the path itself, links not followed | `stat/1` |
+| `:stat_follow` | path | 1 | the stat of what the path names, links followed | `stat/1` |
+| `:stat_both` | path | 2 | the stat of `:stat`, then that of `:stat_follow`. The second has kind `:missing` when the path is a link that leads nowhere | `stat_at/2`, `stats/1` |
+| `:list_stat` | directory | number of entries | the directory's own stat, then one per entry, sorted by name, links not followed | `stat_at/2`, `stats/1` |
+| `:list_stat_follow` | directory | number of entries | the same, links followed; a link that leads nowhere is shown as itself, a `:symlink` | `stat_at/2`, `stats/1` |
+| `:list_kinds` | directory | number of entries | the directory's identity, then each entry's name and kind, sorted by name, links not followed | `identity/1`, `kind_at/2`, `kinds/1` |
+| `:list_kinds_follow` | directory | number of entries | the same, links followed; a `:symlink` is one that leads nowhere | `identity/1`, `kind_at/2`, `kinds/1` |
+| `:writable` | path | 1 when the process's effective user may write to it, 0 when not (permission, a read-only file system, or a running program) | empty | `value` |
+
+When `:stat` or an op after it in the table fails, `body` is not empty: it holds the name of the `errno`, read with `error_name/1` (§7.3).
+
+Which listing to ask for: `:list` for names; `:list_kinds` to walk a tree, since it knows folders from files and gives the identity that detects loops, usually without examining each entry; `:list_stat` when every entry's size, mode or times are needed; `:list_info` for `ls -l`, which also wants owner names and link targets.
 
 `:user_name` and `:group_name` take their id, and `:utc_offsets` its times, as decimal text: build it with `decimal/1` and `times_arg/1` (Silica has no `int_to_string` yet). A malformed number is answered with `ok: false` and `EINVAL`.
 
@@ -262,7 +282,28 @@ An entry that vanished between `readdir` and `lstat`, or that could not be exami
 
 ### 3.5 Wire Format
 
-For reference; use the decoders rather than parsing it yourself. A reply is a run of fields, each `<decimal length>:<bytes>`. The header has six fields: `id op tag value error_code error_text` (op as its number, tag 0 ok, 1 error). The payload follows: one field per name for `:list`; 15 fields per entry, in the order of §3.4, with `kind` as one letter (`f d l p s c b u`), for `:list_info`, `:info` and `:info_follow`; one field for the text ops; one decimal field for `:terminal`; one decimal field per time for `:utc_offsets`; nothing for `:exists`.
+For reference; use the decoders rather than parsing it yourself. A reply is a run of fields, each `<decimal length>:<bytes>`. The header has six fields: `id op tag value error_code error_text` (op as its number, tag 0 ok, 1 error). The payload follows: one field per name for `:list`; 15 fields per entry, in the order of §3.4, with `kind` as one letter (`f d l p s c b u`), for `:list_info`, `:info` and `:info_follow`; one field for the text ops; one decimal field for `:terminal`; one decimal field per time for `:utc_offsets`; nothing for `:exists` and `:writable`; 16 fields per stat, in the order of §3.6, for `:stat`, `:stat_follow`, `:stat_both`, `:list_stat` and `:list_stat_follow`, with `!` as the kind letter of `:missing`; for `:list_kinds` and `:list_kinds_follow`, a field for the identity and one per entry, its kind letter followed by its name. A failed `:stat` or later op has one field, the errno's name.
+
+### 3.6 Stats
+
+`stat/1`, `stats/1` and `stat_at/2` give records of this shape (16 fields):
+
+```silica
+{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }
+```
+
+| Field | Meaning |
+|-------|---------|
+| `name` | the path asked about; in a listing the entry's name, and for the directory itself the path asked about |
+| `kind` | as in §3.4, or `:missing` when the path could not be examined |
+| `mode`, `size`, `links`, `uid`, `gid`, `blocks` | as in §3.4 |
+| `dev`, `ino` | device and inode numbers |
+| `identity` | `"<dev>:<ino>"`. Two paths name the same file exactly when their identities are equal and not `""` |
+| `rdev` | the device a device file stands for |
+| `modified_ns`, `accessed_ns`, `changed_ns` | times in nanoseconds since the Unix epoch |
+| `error` | `""`, or for `:missing` the errno's name (§7.3). The numbers are then 0 and `identity` is `""` |
+
+Unlike an entry (§3.4), a stat has no owner names and no link target: ask `:user_name`, `:group_name` and `:read_link` for those.
 
 ---
 
@@ -465,6 +506,70 @@ fn is_hidden(name: string) -> boolean
 
 `true` when `name` starts with `.`, the names `ls` leaves out without `-a`.
 
+#### 4.2.14 `path_fs@error_name/1`
+
+```silica
+fn error_name(body: string) -> string
+```
+
+The errno's name from the body of a failed `:stat` or later op: `"ENOENT"`, `"EACCES"` and so on (§7.3). `""` for a body that is empty, as a failed older op's is. Call it only when `ok` is `false`.
+
+#### 4.2.15 `path_fs@stat/1`
+
+```silica
+fn stat(body: string) -> Stat
+```
+
+The first stat (§3.6) of a body: the answer to `:stat` or `:stat_follow`, or the directory's own from `:list_stat`. Kind `:missing` with `error` `""` when the body does not hold one.
+
+#### 4.2.16 `path_fs@stats/1`
+
+```silica
+fn stats(body: string) -> List[Stat, mem(normal)]
+```
+
+Every stat of a body, in order. For `:list_stat` the first is the directory's own. About 2.5 µs each.
+
+#### 4.2.17 `path_fs@stat_at/2`
+
+```silica
+fn stat_at(body: string, pos: int64) -> { stat: Stat, next: int64 }
+```
+
+The stat at position `pos` of a body, and the position of the one after it. The first is at 0. `next` is `-1` when there is no stat at `pos`, so a loop is: get one, stop if `next < 0`, use it, go on from `next`. An actor that handles one entry at a time keeps the body and a position in its state instead of a list.
+
+#### 4.2.18 `path_fs@identity/1`
+
+```silica
+fn identity(body: string) -> string
+```
+
+The identity (§3.6) of the directory itself, from a `:list_kinds` or `:list_kinds_follow` body.
+
+#### 4.2.19 `path_fs@kinds/1`
+
+```silica
+fn kinds(body: string) -> List[{ name: string, kind: atom }, mem(normal)]
+```
+
+The entries of a `:list_kinds` or `:list_kinds_follow` body, sorted by name in byte order. `kind` is as in §3.4. 20,000 entries take about 4 ms.
+
+#### 4.2.20 `path_fs@kinds_start/1`
+
+```silica
+fn kinds_start(body: string) -> int64
+```
+
+The position of the first entry of a `:list_kinds` body, where `kind_at/2` starts (0 holds the identity).
+
+#### 4.2.21 `path_fs@kind_at/2`
+
+```silica
+fn kind_at(body: string, pos: int64) -> { name: string, kind: atom, next: int64 }
+```
+
+The entry at position `pos` of a `:list_kinds` body, and the position of the one after it, as `stat_at/2` does for stats. `next` is `-1` when there is none at `pos`.
+
 ### 4.3 `dangerous_path_fs`
 
 #### 4.3.1 `dangerous_path_fs@worker/2`
@@ -531,7 +636,11 @@ Operating-system failures are values: the reply has `ok: false` and carries `err
 | Reply larger than your `max_bytes` | `recreate` gives `(:rejected, :too_large)` |
 | Re-created string is not a reply | `decode` gives `id: -1`, `ok: false` |
 
-`errno` numbers differ between macOS and Linux. Compare `error_text`, or test `ok` only.
+`errno` numbers differ between macOS and Linux. Compare `error_name/1` (§7.3) for the ops that give it, else `error_text`, or test `ok` only.
+
+### 7.3 Error Names
+
+A failed `:stat` or later op (§3.2) gives the `errno`'s name, which is the same on every system: `ENOENT ENOTDIR EISDIR EACCES EPERM EEXIST ENOTEMPTY ELOOP ENAMETOOLONG EINVAL EXDEV EROFS ENOSPC EDQUOT EMLINK ETXTBSY EBUSY EIO ENOMEM EMFILE ENFILE EBADF EFBIG EOVERFLOW ENOTSUP ENOSYS ENXIO ENODEV ESTALE ETIMEDOUT`, or `OTHER`. A path with a NUL byte is `EINVAL`. The same names are in the `error` field of a stat.
 
 ---
 
@@ -643,7 +752,7 @@ A test is a `*_test.silica` file whose `main` returns `:ok` (`silica test <folde
 | Call `dangerous_path_fs@worker` | Spawn it with `spawn_dangerous_registered(..., :dangerous_path_worker, ...)` (§3.1) |
 | Register the worker under another name and use `path_fs@request` | `request` sends to `:dangerous_path_worker` only |
 | Read `body` or `value` without checking `ok` | Branch on `ok`; on `false` use `error_text` |
-| Compare `error_code` with a fixed errno number | errno numbers are platform-specific; use `error_text` or `ok` |
+| Compare `error_code` with a fixed errno number | errno numbers are platform-specific; use `error_name/1`, `error_text` or `ok` |
 | Expect `path@normalize` to resolve symbolic links | Use the `:real_path` op |
 | Pass `utf8: true` to `recreate` | File names may hold any bytes |
 | Expect `.` and `..` in `:list` results | They are left out; add them yourself for `ls -a` |
@@ -665,6 +774,7 @@ Every export in §2, every op in §3.2 and the shapes in §3.3 and §3.4 are sta
 
 | Version | Change |
 |---------|--------|
+| 0.3.0 | Ops `:stat`, `:stat_follow`, `:stat_both`, `:list_stat`, `:list_stat_follow`, `:list_kinds`, `:list_kinds_follow` and `:writable`, §3.2, with device numbers and identities, nanosecond times (§3.6) and portable error names (§7.3); `path_fs@error_name/1`, `stat/1`, `stats/1`, `stat_at/2`, `identity/1`, `kinds/1`, `kinds_start/1` and `kind_at/2`, §4.2.14–§4.2.21. `:cwd` has no length limit. Earlier exports and ops are unchanged |
 | 0.2.0 | Ops `:terminal` (is a descriptor a terminal, and its width) and `:utc_offsets` (the local time zone's offset at given times), §3.2; `path_fs@number/1`, `numbers/1`, `decimal/1` and `times_arg/1`, §4.2.7–§4.2.10. Earlier exports and ops are unchanged. The C wrapper no longer needs a link in the project (§1.4.2) |
 | 0.1.0 | First release: `path` (§4.1), `path_fs` (§4.2) and the worker `dangerous_path_fs` (§4.3) with ops `:list :list_info :info :info_follow :exists :real_path :read_link :cwd :home :user_name :group_name` |
 
@@ -701,4 +811,12 @@ path_fs@numbers(body)         // :utc_offsets             §4.2.8
 path_fs@decimal(n)            // arg of :user_name :group_name   §4.2.9
 path_fs@times_arg(times)      // arg of :utc_offsets      §4.2.10
 path_fs@mode_string(kind, mode)   // "drwxr-xr-x"         §4.2.11
+path_fs@stat(body)            // :stat :stat_follow       §4.2.15
+path_fs@stats(body)           // :list_stat :stat_both    §4.2.16
+path_fs@stat_at(body, pos)    // the same, one at a time  §4.2.17
+path_fs@identity(body)        // :list_kinds, the folder  §4.2.18
+path_fs@kinds(body)           // :list_kinds              §4.2.19
+path_fs@kinds_start(body)     // where kind_at starts     §4.2.20
+path_fs@kind_at(body, pos)    // the same, one at a time  §4.2.21
+path_fs@error_name(body)      // "ENOENT", when not ok    §4.2.14
 ```

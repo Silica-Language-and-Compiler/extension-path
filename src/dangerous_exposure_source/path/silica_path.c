@@ -64,7 +64,25 @@
    whole seconds since the Unix epoch. blocks counts 512-byte blocks. target is the link
    target for a symbolic link and empty otherwise.
 
-   list and list_info leave out "." and "..". value is the number of entries. */
+     stat         16 fields (below) for the path itself (lstat)
+     stat_follow  16 fields for what the path names (stat)
+     stat_both    16 fields as stat, then 16 as stat_follow
+     list_stat    16 fields for the folder, then 16 per entry, entries sorted by name (lstat)
+     list_stat_follow  the same with links followed; a link that leads nowhere is shown as itself
+     list_kinds   one field, the folder's identity, then one per entry: its kind letter and its
+                  name, sorted by name. Usually this needs no stat of the entries
+     list_kinds_follow  the same with links followed; l is a link that leads nowhere
+     writable     no payload; value 1 when this process may write to the path, 0 when not
+
+   When one of these (stat and after) fails, its payload is one field: the errno's name ("ENOENT").
+
+   The 16 fields, in order:
+     name kind mode size links uid gid dev ino identity rdev modified accessed changed blocks error
+   identity is "<dev>:<ino>". Times are in nanoseconds. When the path could not be examined
+   (only in stat_both's second and in a listing), kind is ! and error the errno's name; else
+   error is empty.
+
+   The listings leave out "." and "..". value is the number of entries. */
 
 #define _GNU_SOURCE 1
 #define _DARWIN_C_SOURCE 1
@@ -76,6 +94,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <limits.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <pwd.h>
@@ -102,7 +121,15 @@ enum {
     PATH_OP_USER_NAME = 10,
     PATH_OP_GROUP_NAME = 11,
     PATH_OP_TERMINAL = 12,
-    PATH_OP_UTC_OFFSETS = 13
+    PATH_OP_UTC_OFFSETS = 13,
+    PATH_OP_STAT = 14,
+    PATH_OP_STAT_FOLLOW = 15,
+    PATH_OP_STAT_BOTH = 16,
+    PATH_OP_LIST_STAT = 17,
+    PATH_OP_LIST_STAT_FOLLOW = 18,
+    PATH_OP_LIST_KINDS = 19,
+    PATH_OP_LIST_KINDS_FOLLOW = 20,
+    PATH_OP_WRITABLE = 21
 };
 
 /* Wrapper-local error codes, beside errno values (which are all positive and small). */
@@ -344,6 +371,179 @@ static int64_t parse_id(const char *s, int *good) {
     return (int64_t)v;
 }
 
+/* ---- stat and the operations after it ---- */
+
+#if defined(__APPLE__)
+#define ST_ATIM(st) ((st)->st_atimespec)
+#define ST_MTIM(st) ((st)->st_mtimespec)
+#define ST_CTIM(st) ((st)->st_ctimespec)
+#else
+#define ST_ATIM(st) ((st)->st_atim)
+#define ST_MTIM(st) ((st)->st_mtim)
+#define ST_CTIM(st) ((st)->st_ctim)
+#endif
+
+static int64_t nanos(struct timespec t) {
+    return (int64_t)t.tv_sec * 1000000000 + (int64_t)t.tv_nsec;
+}
+
+/* errno values differ between systems; their names do not. */
+static const char *errno_name(int64_t code) {
+    switch (code) {
+    case ENOENT: return "ENOENT";
+    case ENOTDIR: return "ENOTDIR";
+    case EISDIR: return "EISDIR";
+    case EACCES: return "EACCES";
+    case EPERM: return "EPERM";
+    case EEXIST: return "EEXIST";
+    case ENOTEMPTY: return "ENOTEMPTY";
+    case ELOOP: return "ELOOP";
+    case ENAMETOOLONG: return "ENAMETOOLONG";
+    case EINVAL: return "EINVAL";
+    case SILICA_PATH_ENUL: return "EINVAL";
+    case EXDEV: return "EXDEV";
+    case EROFS: return "EROFS";
+    case ENOSPC: return "ENOSPC";
+    case EDQUOT: return "EDQUOT";
+    case EMLINK: return "EMLINK";
+    case ETXTBSY: return "ETXTBSY";
+    case EBUSY: return "EBUSY";
+    case EIO: return "EIO";
+    case ENOMEM: return "ENOMEM";
+    case EMFILE: return "EMFILE";
+    case ENFILE: return "ENFILE";
+    case EBADF: return "EBADF";
+    case EFBIG: return "EFBIG";
+    case EOVERFLOW: return "EOVERFLOW";
+    case ENOTSUP: return "ENOTSUP";
+    case ENOSYS: return "ENOSYS";
+    case ENXIO: return "ENXIO";
+    case ENODEV: return "ENODEV";
+    case ESTALE: return "ESTALE";
+    case ETIMEDOUT: return "ETIMEDOUT";
+    default: return "OTHER";
+    }
+}
+
+static void field_identity(const struct stat *st) {
+    char text[64];
+    snprintf(text, sizeof text, "%lld:%llu", (long long)st->st_dev, (unsigned long long)st->st_ino);
+    field_str(text);
+}
+
+/* The 16 fields. code is 0, or the errno that kept name from being examined. */
+static void put_stat(const char *name, const struct stat *found, int code) {
+    static const struct stat nothing;
+    const struct stat *st = code == 0 ? found : &nothing;
+    char kind = code == 0 ? kind_letter(st->st_mode) : '!';
+    field_str(name);
+    field_bytes(&kind, 1);
+    field_int((int64_t)(st->st_mode & 07777));
+    field_int((int64_t)st->st_size);
+    field_int((int64_t)st->st_nlink);
+    field_int((int64_t)st->st_uid);
+    field_int((int64_t)st->st_gid);
+    field_int((int64_t)st->st_dev);
+    field_int((int64_t)st->st_ino);
+    if (code == 0) field_identity(st); else field_str("");
+    field_int((int64_t)st->st_rdev);
+    field_int(nanos(ST_MTIM(st)));
+    field_int(nanos(ST_ATIM(st)));
+    field_int(nanos(ST_CTIM(st)));
+    field_int((int64_t)st->st_blocks);
+    field_str(code == 0 ? "" : errno_name(code));
+}
+
+static silica_path_tagged do_stat(const char *p, int follow) {
+    struct stat st;
+    if ((follow ? stat(p, &st) : lstat(p, &st)) != 0) return fail(errno);
+    put_stat(p, &st, 0);
+    return ok(1);
+}
+
+static silica_path_tagged do_stat_both(const char *p) {
+    struct stat st;
+    if (lstat(p, &st) != 0) return fail(errno);
+    put_stat(p, &st, 0);
+    put_stat(p, &st, stat(p, &st) == 0 ? 0 : errno);
+    return ok(2);
+}
+
+/* The letter readdir gives for an entry, or 0 when it does not say (or a link must be followed). */
+static char entry_letter(const struct dirent *e, int follow) {
+    switch (e->d_type) {
+    case DT_REG: return 'f';
+    case DT_DIR: return 'd';
+    case DT_LNK: return follow ? 0 : 'l';
+    case DT_FIFO: return 'p';
+    case DT_SOCK: return 's';
+    case DT_CHR: return 'c';
+    case DT_BLK: return 'b';
+    default: return 0;
+    }
+}
+
+/* Names are kept as "<letter><name>", the letter being a space until it is known. */
+static int by_entry_name(const void *a, const void *b) {
+    return strcmp(*(char *const *)a + 1, *(char *const *)b + 1);
+}
+
+static silica_path_tagged do_list_stat(const char *dir, int kinds_only, int follow) {
+    struct stat st;
+    struct dirent *e;
+    char **names = 0;
+    size_t count = 0, cap = 0, i;
+    int err = 0;
+    DIR *d = opendir(dir);
+    if (d == 0) return fail(errno);
+    if (fstat(dirfd(d), &st) != 0) { err = errno; closedir(d); return fail(err); }
+    if (kinds_only) field_identity(&st); else put_stat(dir, &st, 0);
+    for (;;) {
+        size_t n;
+        char letter;
+        errno = 0;
+        e = readdir(d);
+        if (e == 0) { err = errno; break; }
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        if (count == cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            char **grown = (char **)realloc(names, ncap * sizeof *names);
+            if (grown == 0) { err = ENOMEM; break; }
+            names = grown;
+            cap = ncap;
+        }
+        n = strlen(e->d_name);
+        names[count] = (char *)malloc(n + 2);
+        if (names[count] == 0) { err = ENOMEM; break; }
+        letter = entry_letter(e, follow);
+        names[count][0] = letter ? letter : ' ';
+        memcpy(names[count] + 1, e->d_name, n + 1);
+        count++;
+    }
+    if (err == 0 && count > 1) qsort(names, count, sizeof *names, by_entry_name);
+    for (i = 0; i < count; i++) {
+        char *name = names[i] + 1;
+        if (err == 0 && !(kinds_only && names[i][0] != ' ')) {
+            int r = fstatat(dirfd(d), name, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+            if (r != 0 && follow) r = fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW);
+            names[i][0] = r == 0 ? kind_letter(st.st_mode) : 'u';
+            if (!kinds_only) put_stat(name, &st, r == 0 ? 0 : errno);
+        }
+        if (err == 0 && kinds_only) field_str(names[i]);
+        free(names[i]);
+    }
+    free(names);
+    closedir(d);
+    if (err != 0) return fail(err);
+    return ok((int64_t)count);
+}
+
+static silica_path_tagged do_writable(const char *p) {
+    if (faccessat(AT_FDCWD, p, W_OK, AT_EACCESS) == 0) return ok(1);
+    if (errno == EACCES || errno == EPERM || errno == EROFS || errno == ETXTBSY) return ok(0);
+    return fail(errno);
+}
+
 /* The width of the terminal on fd: the window size, else $COLUMNS, else 0. */
 static int64_t terminal_columns(int fd, int is_tty) {
     const char *env;
@@ -394,6 +594,10 @@ static silica_path_tagged do_utc_offsets(const char *arg) {
 }
 
 static silica_path_tagged remember(int64_t op, silica_path_tagged r) {
+    if (r.tag != 0 && op >= PATH_OP_STAT && op <= PATH_OP_WRITABLE) {
+        payload_reset();
+        field_str(errno_name(r.error_code));
+    }
     last_op = op;
     last_tag = r.tag;
     last_value = r.value;
@@ -443,9 +647,10 @@ silica_path_tagged silica_path_op(int64_t op, const uint8_t *path_ptr, uint64_t 
         break;
     }
     case PATH_OP_CWD: {
-        char out[PATH_MAX];
-        if (getcwd(out, sizeof out) == 0) { r = fail(errno); break; }
+        char *out = getcwd(0, 0);   /* both systems allocate what it needs */
+        if (out == 0) { r = fail(errno); break; }
         field_str(out);
+        free(out);
         r = ok(1);
         break;
     }
@@ -475,6 +680,26 @@ silica_path_tagged silica_path_op(int64_t op, const uint8_t *path_ptr, uint64_t 
         break;
     case PATH_OP_UTC_OFFSETS:
         r = do_utc_offsets(p);
+        break;
+    case PATH_OP_STAT:
+        r = do_stat(p, 0);
+        break;
+    case PATH_OP_STAT_FOLLOW:
+        r = do_stat(p, 1);
+        break;
+    case PATH_OP_STAT_BOTH:
+        r = do_stat_both(p);
+        break;
+    case PATH_OP_LIST_STAT:
+    case PATH_OP_LIST_STAT_FOLLOW:
+        r = do_list_stat(p, 0, op == PATH_OP_LIST_STAT_FOLLOW);
+        break;
+    case PATH_OP_LIST_KINDS:
+    case PATH_OP_LIST_KINDS_FOLLOW:
+        r = do_list_stat(p, 1, op == PATH_OP_LIST_KINDS_FOLLOW);
+        break;
+    case PATH_OP_WRITABLE:
+        r = do_writable(p);
         break;
     default:
         r = fail(SILICA_PATH_EBADOP);

@@ -23,13 +23,22 @@ export times_arg/1;
 export mode_string/2;
 export kind_letter/1;
 export is_hidden/1;
+export error_name/1;
+export stat/1;
+export stats/1;
+export stat_at/2;
+export identity/1;
+export kinds/1;
+export kinds_start/1;
+export kind_at/2;
 
 // ---- requests -------------------------------------------------------------------------------
 
 // Asks the worker, registered as :dangerous_path_worker (SPEC.md §3.1), to run op on arg; the
 // reply goes to reply_to as (:path_reply, raw) and carries id back. op is one of :list
 // :list_info :info :info_follow :exists :real_path :read_link :cwd :home :user_name :group_name
-// :terminal :utc_offsets (an unknown op is answered with an error). true when the request was queued; false when no
+// :terminal :utc_offsets :stat :stat_follow :stat_both :list_stat :list_stat_follow :list_kinds
+// :list_kinds_follow :writable (an unknown op is answered with an error). true when the request was queued; false when no
 // worker is registered.
 fn request(op: atom, reply_to: actor_ref, id: int64, arg: string) -> boolean {
     sequence proc[concurrency]
@@ -146,6 +155,14 @@ fn op_name(code: int64) -> atom {
         11 -> :group_name;
         12 -> :terminal;
         13 -> :utc_offsets;
+        14 -> :stat;
+        15 -> :stat_follow;
+        16 -> :stat_both;
+        17 -> :list_stat;
+        18 -> :list_stat_follow;
+        19 -> :list_kinds;
+        20 -> :list_kinds_follow;
+        21 -> :writable;
         _: int64 -> :unknown
     }
 }
@@ -523,4 +540,195 @@ fn mode_string(kind: atom, mode: int64) -> string {
 // true when name starts with '.' (ls leaves such names out without -a).
 fn is_hidden(name: string) -> boolean {
     starts_with(name, ".")
+}
+
+// ---- :stat and the ops after it -------------------------------------------------------------
+
+// The errno's name ("ENOENT", the same on every system) of a failed reply to :stat or an op
+// after it; "" for the older ops.
+fn error_name(body: string) -> string {
+    text(body)
+}
+
+// The kind atom of a kind letter's byte.
+fn byte_kind(b: int64) -> atom {
+    case b of {
+        102 -> :file;
+        100 -> :dir;
+        108 -> :symlink;
+        112 -> :fifo;
+        115 -> :socket;
+        99 -> :char_device;
+        98 -> :block_device;
+        33 -> :missing;
+        _: int64 -> :unknown
+    }
+}
+
+fn no_stat() -> { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } {
+    { name: "", kind: :missing, mode: 0, size: 0, links: 0, uid: 0, gid: 0, dev: 0, ino: 0, identity: "", rdev: 0, modified_ns: 0, accessed_ns: 0, changed_ns: 0, blocks: 0, error: "" }
+}
+
+// The stat at position pos of a body (0 is the first), and the position after it: next is -1
+// when there is none. It lets a program walk a long listing without building a list.
+fn stat_at(body: string, pos: int64) -> { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } {
+    case pos < 0 or pos >= length_bytes(body) of {
+        true -> { stat: no_stat(), next: 0 - 1 };
+        false -> read_stat(body, pos)
+    }
+}
+
+fn read_stat(s: string, pos: int64) -> { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } {
+    a1: (string, int64) <- field(s, pos);
+    (name: string, p1: int64) <- a1;
+    a2: (string, int64) <- field(s, p1);
+    (kind: string, p2: int64) <- a2;
+    a3: (int64, int64) <- int_field(s, p2);
+    (mode: int64, p3: int64) <- a3;
+    a4: (int64, int64) <- int_field(s, p3);
+    (size: int64, p4: int64) <- a4;
+    a5: (int64, int64) <- int_field(s, p4);
+    (links: int64, p5: int64) <- a5;
+    a6: (int64, int64) <- int_field(s, p5);
+    (uid: int64, p6: int64) <- a6;
+    a7: (int64, int64) <- int_field(s, p6);
+    (gid: int64, p7: int64) <- a7;
+    a8: (int64, int64) <- int_field(s, p7);
+    (dev: int64, p8: int64) <- a8;
+    a9: (int64, int64) <- int_field(s, p8);
+    (ino: int64, p9: int64) <- a9;
+    a10: (string, int64) <- field(s, p9);
+    (identity: string, p10: int64) <- a10;
+    a11: (int64, int64) <- int_field(s, p10);
+    (rdev: int64, p11: int64) <- a11;
+    a12: (int64, int64) <- int_field(s, p11);
+    (modified_ns: int64, p12: int64) <- a12;
+    a13: (int64, int64) <- int_field(s, p12);
+    (accessed_ns: int64, p13: int64) <- a13;
+    a14: (int64, int64) <- int_field(s, p13);
+    (changed_ns: int64, p14: int64) <- a14;
+    a15: (int64, int64) <- int_field(s, p14);
+    (blocks: int64, p15: int64) <- a15;
+    a16: (string, int64) <- field(s, p15);
+    (error: string, p16: int64) <- a16;
+    case p16 < 0 of {
+        true -> { stat: no_stat(), next: 0 - 1 };
+        false -> { stat: { name: name, kind: byte_kind(first_byte(kind)), mode: mode, size: size, links: links, uid: uid, gid: gid, dev: dev, ino: ino, identity: identity, rdev: rdev, modified_ns: modified_ns, accessed_ns: accessed_ns, changed_ns: changed_ns, blocks: blocks, error: error }, next: p16 }
+    }
+}
+
+fn first_byte(s: string) -> int64 {
+    case s == "" of {
+        true -> 0;
+        false -> at(s, 0)
+    }
+}
+
+// The first stat of a body: the answer to :stat and :stat_follow. For an empty body its kind is
+// :missing.
+fn stat(body: string) -> { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } {
+    stat_at(body, 0).stat
+}
+
+fn stats_from(body: string, pos: int64, acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] {
+    got: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- stat_at(body, pos);
+    case got.next < 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                more: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] <- prepend[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)](got.stat, acc)
+            produces
+                pure stats_from(body, got.next, more)
+            end
+        }
+    }
+}
+
+fn reverse_stats(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)], acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] <- prepend[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)](h, acc)
+            produces
+                pure reverse_stats(t, more)
+            end
+        }
+    }
+}
+
+// Every stat of a body, in order. For :list_stat the first is the folder's own.
+fn stats(body: string) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] <- empty[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)]();
+        out: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] <- reverse_stats(stats_from(body, 0, none), none)
+    produces
+        pure out
+    end
+}
+
+// The folder's identity ("<device>:<inode>") from a :list_kinds body.
+fn identity(body: string) -> string {
+    text(body)
+}
+
+// The position of the first entry of a :list_kinds body, for kind_at.
+fn kinds_start(body: string) -> int64 {
+    f: (string, int64) <- field(body, 0);
+    (_id: string, next: int64) <- f;
+    next
+}
+
+// The entry at position pos of a :list_kinds body, and the position after it: next is -1 when
+// there is none.
+fn kind_at(body: string, pos: int64) -> { name: string, kind: atom, next: int64 } {
+    n: int64 <- length_bytes(body);
+    case pos < 0 or pos >= n of {
+        true -> { name: "", kind: :missing, next: 0 - 1 };
+        false -> {
+            lp: (int64, int64) <- length_at(body, pos, n, 0, 0);
+            (len: int64, start: int64) <- lp;
+            case len < 1 or start + len > n of {
+                true -> { name: "", kind: :missing, next: 0 - 1 };
+                false -> { name: slice(body, start + 1, start + len), kind: byte_kind(at(body, start)), next: start + len }
+            }
+        }
+    }
+}
+
+fn kinds_from(body: string, pos: int64, acc: List[{ name: string, kind: atom }, mem(normal)]) -> List[{ name: string, kind: atom }, mem(normal)] {
+    got: { name: string, kind: atom, next: int64 } <- kind_at(body, pos);
+    case got.next < 0 of {
+        true -> acc;
+        false -> {
+            sequence proc[mem(normal)]
+                more: List[{ name: string, kind: atom }, mem(normal)] <- prepend[{ name: string, kind: atom }, mem(normal)]({ name: got.name, kind: got.kind }, acc)
+            produces
+                pure kinds_from(body, got.next, more)
+            end
+        }
+    }
+}
+
+fn reverse_kinds(xs: List[{ name: string, kind: atom }, mem(normal)], acc: List[{ name: string, kind: atom }, mem(normal)]) -> List[{ name: string, kind: atom }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom }, t: List[{ name: string, kind: atom }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[{ name: string, kind: atom }, mem(normal)] <- prepend[{ name: string, kind: atom }, mem(normal)](h, acc)
+            produces
+                pure reverse_kinds(t, more)
+            end
+        }
+    }
+}
+
+// The entries of a :list_kinds body, sorted by name (byte order).
+fn kinds(body: string) -> List[{ name: string, kind: atom }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ name: string, kind: atom }, mem(normal)] <- empty[{ name: string, kind: atom }, mem(normal)]();
+        out: List[{ name: string, kind: atom }, mem(normal)] <- reverse_kinds(kinds_from(body, kinds_start(body), none), none)
+    produces
+        pure out
+    end
 }

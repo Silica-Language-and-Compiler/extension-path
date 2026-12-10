@@ -13,7 +13,7 @@
 
 [package]
 name = "path"         # the repository and release zip name: letters, digits, - _ .
-version = "0.2.0"                  # the lowest version the next release may take (see README)
+version = "0.3.0"                  # the lowest version the next release may take (see README)
 description = "OS path tools for Silica: pure path manipulation, plus directory listings and file metadata through a C wrapper."
 license = "Apache-2.0"
 repository = "Silica-Language-and-Compiler/extension-path"   # GitHub owner/name

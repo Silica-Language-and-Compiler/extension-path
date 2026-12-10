@@ -27,6 +27,14 @@ fn op_code(op: atom) -> int64 {
         :group_name -> 11;
         :terminal -> 12;
         :utc_offsets -> 13;
+        :stat -> 14;
+        :stat_follow -> 15;
+        :stat_both -> 16;
+        :list_stat -> 17;
+        :list_stat_follow -> 18;
+        :list_kinds -> 19;
+        :list_kinds_follow -> 20;
+        :writable -> 21;
         _: atom -> 0
     }
 }
