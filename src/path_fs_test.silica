@@ -1,0 +1,82 @@
+// Pure tests for path_fs: decoding replies built by hand, and the presentation helpers. The
+// worker itself is tested by dangerous_path_fs_test.silica.
+
+use path_fs;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn count(xs: List[string, mem(normal)], n: int64) -> int64 {
+    case xs of {
+        []: List[string, mem(normal)] -> n;
+        [_h: string, t: List[string, mem(normal)]] -> count(t, n + 1)
+    }
+}
+
+fn first(xs: List[string, mem(normal)]) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> "";
+        [h: string, _t: List[string, mem(normal)]] -> h
+    }
+}
+
+// Header: id 7, op 1 (:list), tag 0, value 2, no error; payload: "a b" and "c:d" (bytes the
+// format must carry as they are).
+fn list_reply() -> string {
+    "1:71:11:01:21:00:3:a b3:c:d"
+}
+
+// Header for an error: id 3, op 1, tag 1, errno 2, its text.
+fn error_reply() -> string {
+    "1:31:11:11:01:225:No such file or directory"
+}
+
+// An :info reply for a symbolic link "ln" -> "target", mode 0755, owner root/wheel.
+fn info_reply() -> string {
+    "1:11:31:01:11:00:2:ln1:l3:4932:121:11:01:04:root5:wheel10:170000000010:170000000110:17000000023:9991:06:target"
+}
+
+fn main() -> atom {
+    r1: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(list_reply());
+    names: List[string, mem(normal)] <- path_fs@names(r1.body);
+    d1: boolean <- check("decode list header", r1.id == 7 and r1.op == :list and r1.ok and r1.value == 2 and r1.error_code == 0);
+    d2: boolean <- check("decode list names", count(names, 0) == 2 and first(names) == "a b");
+
+    r2: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(error_reply());
+    d3: boolean <- check("decode error", r2.id == 3 and r2.ok == false and r2.error_code == 2 and r2.error_text == "No such file or directory");
+
+    r3: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode("garbage");
+    d4: boolean <- check("decode malformed", r3.id == 0 - 1 and r3.ok == false);
+
+    r4: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(info_reply());
+    e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string } <- path_fs@entry(r4.body);
+    d5: boolean <- check("decode entry", r4.op == :info and e.name == "ln" and e.kind == :symlink and e.mode == 493 and e.size == 12 and e.user == "root" and e.group == "wheel" and e.modified == 1700000000 and e.inode == 999 and e.target == "target");
+    d6: boolean <- check("entry of nothing", path_fs@entry("").kind == :unknown);
+    d7: boolean <- check("text", path_fs@text("4:/tmp") == "/tmp" and path_fs@text("") == "");
+
+    m1: boolean <- check("mode dir", path_fs@mode_string(:dir, 493) == "drwxr-xr-x");
+    m2: boolean <- check("mode file", path_fs@mode_string(:file, 420) == "-rw-r--r--");
+    m3: boolean <- check("mode setuid", path_fs@mode_string(:file, 2541) == "-rwsr-xr-x");
+    m4: boolean <- check("mode sticky", path_fs@mode_string(:dir, 1023) == "drwxrwxrwt");
+    m5: boolean <- check("mode setgid no x", path_fs@mode_string(:file, 1440) == "-rw-r-S---");
+    m6: boolean <- check("mode link", path_fs@mode_string(:symlink, 511) == "lrwxrwxrwx");
+
+    h1: boolean <- check("is_hidden", path_fs@is_hidden(".git") and not path_fs@is_hidden("src"));
+    k1: boolean <- check("kind_letter", path_fs@kind_letter(:fifo) == "p" and path_fs@kind_letter(:unknown) == "?");
+
+    case d1 and d2 and d3 and d4 and d5 and d6 and d7 and m1 and m2 and m3 and m4 and m5 and m6 and h1 and k1 of {
+        true -> :ok;
+        false -> :fail
+    }
+}
