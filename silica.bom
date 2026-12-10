@@ -37,4 +37,4 @@ exports = ["path", "path_fs", "dangerous_path_fs"]   # the modules users may `us
 [release]
 # Files and folders copied into the release zip besides the modules. SPEC.md and silica.bom are
 # always included.
-include = ["README.md", "LICENSE"]
+include = ["README.md", "LICENSE", "NOTICE"]
