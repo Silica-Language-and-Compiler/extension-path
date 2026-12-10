@@ -77,6 +77,47 @@ fn no_times() -> List[int64, mem(normal)] {
     end
 }
 
+fn two_stats() -> string {
+    "3:a b1:f3:42019:92233720368547758071:13:5012:208:167772312:7711:16777231:771:019:17000000001234567892:-519:17000000000000000011:80:4:gone1:!1:01:01:01:01:01:01:00:1:01:01:01:01:06:ENOENT"
+}
+
+fn count_stats(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)], n: int64) -> int64 {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)] -> n;
+        [_h: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, mem(normal)]] -> count_stats(t, n + 1)
+    }
+}
+
+// "dir:a:b file:z symlink:q " and so on, in order.
+fn spell_kinds(xs: List[{ name: string, kind: atom }, mem(normal)]) -> string {
+    case xs of {
+        []: List[{ name: string, kind: atom }, mem(normal)] -> "";
+        [h: { name: string, kind: atom }, t: List[{ name: string, kind: atom }, mem(normal)]] -> concat(concat(concat(path_fs@kind_letter(h.kind), h.name), " "), spell_kinds(t))
+    }
+}
+
+fn stat_tests() -> boolean {
+    s: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string } <- path_fs@stat(two_stats());
+    b1: boolean <- check("stat", s.name == "a b" and s.kind == :file and s.mode == 420 and s.size == 9223372036854775807 and s.gid == 20 and s.dev == 16777231 and s.ino == 77 and s.identity == "16777231:77" and s.rdev == 0);
+    b2: boolean <- check("stat times", s.modified_ns == 1700000000123456789 and s.accessed_ns == 0 - 5 and s.changed_ns == 1700000000000000001 and s.blocks == 8 and s.error == "");
+    one: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- path_fs@stat_at(two_stats(), 0);
+    two: { stat: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, dev: int64, ino: int64, identity: string, rdev: int64, modified_ns: int64, accessed_ns: int64, changed_ns: int64, blocks: int64, error: string }, next: int64 } <- path_fs@stat_at(two_stats(), one.next);
+    b3: boolean <- check("stat_at", two.stat.name == "gone" and two.stat.kind == :missing and two.stat.error == "ENOENT" and path_fs@stat_at(two_stats(), two.next).next < 0);
+    b4: boolean <- check("stats", count_stats(path_fs@stats(two_stats()), 0) == 2 and count_stats(path_fs@stats(""), 0) == 0);
+    b5: boolean <- check("stat malformed", path_fs@stat("").kind == :missing and path_fs@stat("3:a b1:f").kind == :missing);
+    b1 and b2 and b3 and b4 and b5
+}
+
+fn kind_tests() -> boolean {
+    body: string <- "3:1:24:da:b2:fz2:lq";
+    b1: boolean <- check("kinds", path_fs@identity(body) == "1:2" and spell_kinds(path_fs@kinds(body)) == "da:b -z lq ");
+    first: { name: string, kind: atom, next: int64 } <- path_fs@kind_at(body, path_fs@kinds_start(body));
+    b2: boolean <- check("kind_at", first.name == "a:b" and first.kind == :dir and path_fs@kind_at(body, first.next).name == "z");
+    b3: boolean <- check("kinds of nothing", spell_kinds(path_fs@kinds("3:1:2")) == "" and spell_kinds(path_fs@kinds("")) == "" and path_fs@kind_at("3:1:2", 5).next < 0);
+    b4: boolean <- check("error_name", path_fs@error_name("6:ENOENT") == "ENOENT" and path_fs@error_name("") == "");
+    b1 and b2 and b3 and b4
+}
+
 fn main() -> atom {
     r1: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(list_reply());
     names: List[string, mem(normal)] <- path_fs@names(r1.body);
@@ -113,7 +154,10 @@ fn main() -> atom {
     none: List[int64, mem(normal)] <- no_times();
     a2: boolean <- check("times_arg", path_fs@times_arg(ts) == " 0 1700000000 -5" and path_fs@times_arg(none) == "");
 
-    case n1 and n2 and a1 and a2 and d1 and d2 and d3 and d4 and d5 and d6 and d7 and m1 and m2 and m3 and m4 and m5 and m6 and h1 and k1 of {
+    st: boolean <- stat_tests();
+    kt: boolean <- kind_tests();
+
+    case st and kt and n1 and n2 and a1 and a2 and d1 and d2 and d3 and d4 and d5 and d6 and d7 and m1 and m2 and m3 and m4 and m5 and m6 and h1 and k1 of {
         true -> :ok;
         false -> :fail
     }

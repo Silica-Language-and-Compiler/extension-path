@@ -5,8 +5,9 @@ Operating-system path tools for Silica, as an extension a project adds with `sil
 - **`path`**: pure path-string manipulation: `join`, `join_all`, `basename`, `dirname`,
   `extension`, `stem`, `with_extension`, `is_absolute`, `components`, `normalize`.
 - **`path_fs`** + **`dangerous_path_fs`**: the file system: list a directory, read a file's or
-  directory's metadata (kind, permissions, size, owner and group, times, inode, link target),
-  check that a path exists, resolve the real path, read a link, and get the current directory,
+  directory's metadata (kind, permissions, size, owner and group, times to the nanosecond, device
+  and inode, link target), with the same error names on every system,
+  check that a path exists or can be written to, resolve the real path, read a link, and get the current directory,
   the home directory and user/group names, whether standard output is a terminal (and its
   width), and the local time zone's offset from UTC at given times.
 
