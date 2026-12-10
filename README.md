@@ -1,0 +1,79 @@
+# extension-path
+
+Operating-system path tools for Silica, as an extension a project adds with `silica install path`:
+
+- **`path`**: pure path-string manipulation: `join`, `join_all`, `basename`, `dirname`,
+  `extension`, `stem`, `with_extension`, `is_absolute`, `components`, `normalize`.
+- **`path_fs`** + **`dangerous_path_fs`**: the file system: list a directory, read a file's or
+  directory's metadata (kind, permissions, size, owner and group, times, inode, link target),
+  check that a path exists, resolve the real path, read a link, and get the current directory,
+  the home directory and user/group names.
+
+Silica has no built-in for reading directories or file metadata yet, so the file-system half
+goes through a small C wrapper (`src/dangerous_exposure_source/path/silica_path.c`) run by an
+FFI worker actor. Everything else is Silica. [`SPEC.md`](SPEC.md) is the full specification:
+the worker protocol, every function, the taint rules and the anti-patterns.
+
+## Use it
+
+```bash
+silica install path                     # into ./ext/path/
+mkdir -p dangerous_exposure_source      # let the build find the C wrapper (SPEC.md §1.4.2)
+ln -s ../ext/path/dangerous_exposure_source/path dangerous_exposure_source/path
+```
+
+```silica
+use path;
+path@normalize("/srv/app/../logs/./today/")   // "/srv/logs/today"
+```
+
+For the file system, spawn the worker once, ask with `path_fs@request`, and re-create each
+`(:path_reply, raw)` in the handler that receives it before decoding it with `path_fs`
+(SPEC.md §3, §5.3, §8.2). [`examples/ls`](examples/ls) is a complete `ls -l` built this way.
+
+## What is in this repository
+
+| Path | What it is |
+|------|------------|
+| [`silica.bom`](silica.bom) | The bill of materials: name, version, compilers and targets, exported modules, and what goes into the release |
+| [`SPEC.md`](SPEC.md) | The specification. It ships in the release, so users and their AI agents can read how to use every export |
+| [`src/`](src) | The modules, the C wrapper and its sidecar under `dangerous_exposure_source/path/`, and the tests (`*_test.silica`, kept out of the release) |
+| [`examples/ls`](examples/ls) | `ls -l` in Silica, using the extension through `ext/`, the way its users will |
+| [`tools/package.sh`](tools/package.sh) | Builds the release zip from `silica.bom` |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml) | Tests on every platform, then releases each merge into `main` |
+
+## Develop
+
+```bash
+silica test src                  # path_test, path_fs_test (pure), dangerous_path_fs_test (real worker)
+tools/package.sh                 # dist/path.zip, as the release builds it
+
+cd examples/ls                   # try the zip the way a user would
+silica install ../../dist/path.zip
+silica run . -- -a /usr/bin      # exits 2 (:ok) when the folder was listed
+```
+
+A test sits next to the module it tests, so the build finds that module as a sibling file. The
+`silica` CLI builds `libsilica_path.a` from the C file on the first build, with the target's C
+compiler. The compiler prints warning W4001 for each FFI binding; that is expected.
+
+## Release
+
+Every merge into `main` that passes the tests is released by the
+[Build and release](.github/workflows/release.yml) workflow, as `vX.Y.Z`:
+
+- **`path.zip`**: the modules of `src/` (keeping their paths, without tests), the C
+  wrapper and its sidecar, `SPEC.md`, `silica.bom` with the release version written in, and the
+  files in `[release].include`. `silica install path` downloads it into a project's `ext/<name>/`,
+  without the `extension-` prefix (`ext/path/`).
+- **`SPEC.md`**, on its own.
+
+Each release bumps the patch number of the newest tag. To start a new minor or major version,
+raise `version` in `silica.bom`; the next release takes it.
+
+Before packaging, `tools/package.sh` checks that every module in `[modules].exports` exists and
+is mentioned in `SPEC.md`, so a release never ships a module its users cannot read about.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

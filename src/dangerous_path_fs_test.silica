@@ -1,0 +1,132 @@
+// Tests for dangerous_path_fs and path_fs together: a real worker answers real queries about
+// paths every macOS and Linux host has ("/", "/usr", uid 0), so the result does not depend on the
+// folder the test is run from. `silica test src` runs it; it passes when the program exits with status 2
+// (the status a test's :ok gives).
+//
+// The test asks, in order: :cwd, :list "/", :list_info "/", :info "/usr", :exists on "/usr" and
+// on a missing path, :list on a missing folder (an error), :real_path ".", an unknown op,
+// :user_name "0" and :info_follow "/usr". Each reply is checked in its handler; the last one ends the program.
+module dangerous_path_fs_test;
+
+use path_fs;
+use dangerous_path_fs;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn contains_name(names: List[string, mem(normal)], want: string) -> boolean {
+    case names of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> case h == want of {
+            true -> true;
+            false -> contains_name(t, want)
+        }
+    }
+}
+
+fn find_kind(es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)], want: string) -> atom {
+    case es of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] -> :missing;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]] -> case h.name == want of {
+            true -> h.kind;
+            false -> find_kind(t, want)
+        }
+    }
+}
+
+// Checks one decoded reply; true when it is what request number id should answer.
+fn verify(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }) -> boolean {
+    case r.id of {
+        1 -> check("cwd", r.ok and r.op == :cwd and starts_with(path_fs@text(r.body), "/"));
+        2 -> check("list", r.ok and r.value > 0 and contains_name(path_fs@names(r.body), "usr"));
+        3 -> {
+            es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- path_fs@entries(r.body);
+            check("list_info", r.ok and find_kind(es, "usr") == :dir and find_kind(es, "no-such-entry") == :missing)
+        };
+        4 -> {
+            e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string } <- path_fs@entry(r.body);
+            check("info", r.ok and e.kind == :dir and e.links >= 1 and e.modified > 0 and e.inode > 0 and e.name == "/usr" and e.mode > 0)
+        };
+        5 -> check("exists", r.ok and r.value == 1);
+        6 -> check("exists missing", r.ok and r.value == 0);
+        7 -> check("list missing", r.ok == false and r.error_code > 0 and length_bytes(r.error_text) > 0);
+        8 -> check("real_path", r.ok and starts_with(path_fs@text(r.body), "/"));
+        9 -> check("unknown op", r.ok == false and r.op == :unknown);
+        10 -> check("user_name", r.ok and path_fs@text(r.body) == "root");
+        11 -> check("info_follow", r.ok and path_fs@entry(r.body).kind == :dir);
+        _: int64 -> check("unexpected reply id", false)
+    }
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+// state: { replies: int64, good: boolean }
+fn client(msg: (:path_reply, string), state: { replies: int64, good: boolean }) -> (:no_reply, { replies: int64, good: boolean }) {
+    case msg of {
+        (:path_reply, raw: string) -> {
+            sequence proc[transport]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 16777216 });
+                ok_now: boolean <- case rc of {
+                    (:ok, text: string) -> verify(path_fs@decode(text));
+                    (:rejected, _why: atom) -> check("recreate", false)
+                };
+                good: boolean <- state.good and ok_now;
+                replies: int64 <- state.replies + 1;
+                _: boolean <- case replies == 11 of {
+                    true -> finish(case good of { true -> 2; false -> 1 });
+                    false -> true
+                }
+            produces
+                pure (:no_reply, { replies: replies, good: good })
+            end
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(_report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        c: actor_ref <- spawn({ replies: 0, good: true }, client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- path_fs@request(:cwd, c, 1, "");
+        _: boolean <- path_fs@request(:list, c, 2, "/");
+        _: boolean <- path_fs@request(:list_info, c, 3, "/");
+        _: boolean <- path_fs@request(:info, c, 4, "/usr");
+        _: boolean <- path_fs@request(:exists, c, 5, "/usr");
+        _: boolean <- path_fs@request(:exists, c, 6, "no/such/path/here");
+        _: boolean <- path_fs@request(:list, c, 7, "no-such-folder");
+        _: boolean <- path_fs@request(:real_path, c, 8, ".");
+        _: boolean <- path_fs@request(:frobnicate, c, 9, ".");
+        _: boolean <- path_fs@request(:user_name, c, 10, "0");
+        _: boolean <- path_fs@request(:info_follow, c, 11, "/usr");
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

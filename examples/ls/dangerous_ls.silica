@@ -1,0 +1,240 @@
+// ls: a small `ls -l` written with extension-path, the way a user of the extension writes it.
+//
+//   silica run . -- [-a] [folder]
+//
+// It lists one folder (default ".") as ls -l does: mode, links, owner, group, size, the time of
+// the last change (UTC) and the name, with "-> target" for a symbolic link. Names starting with
+// '.' are left out unless -a is given. It exits 2 (the status of :ok) when the folder was listed,
+// and 1 when it could not be read.
+//
+// SETUP after `silica install path` (SPEC.md §1.4): this folder holds the link
+//     dangerous_exposure_source/path -> ../ext/path/dangerous_exposure_source/path
+// so the build finds the extension's C wrapper. The program's module name starts with
+// dangerous_ because it uses a dangerous_* module (SPEC.md §5.2).
+module dangerous_ls;
+
+use path;
+use path_fs;
+use dangerous_path_fs;
+
+// ---- text -----------------------------------------------------------------------------------
+
+fn digit_codes(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](48 + n % 10, acc)
+    produces
+        pure case n < 10 of {
+            true -> more;
+            false -> digit_codes(n / 10, more)
+        }
+    end
+}
+
+// n (>= 0) in decimal.
+fn decimal(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- digit_codes(n, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+fn spaces(n: int64) -> string {
+    case n <= 0 of {
+        true -> "";
+        false -> concat(" ", spaces(n - 1))
+    }
+}
+
+fn pad_left(s: string, width: int64) -> string {
+    concat(spaces(width - length_chars(s)), s)
+}
+
+fn pad_right(s: string, width: int64) -> string {
+    concat(s, spaces(width - length_chars(s)))
+}
+
+fn two(n: int64) -> string {
+    case n < 10 of {
+        true -> concat("0", decimal(n));
+        false -> decimal(n)
+    }
+}
+
+// Seconds since the epoch as "YYYY-MM-DD hh:mm" in UTC (days to civil date: H. Hinnant's
+// algorithm).
+fn timestamp(secs: int64) -> string {
+    days: int64 <- case secs >= 0 of { true -> secs / 86400; false -> (secs - 86399) / 86400 };
+    rest: int64 <- secs - days * 86400;
+    z: int64 <- days + 719468;
+    era: int64 <- case z >= 0 of { true -> z / 146097; false -> (z - 146096) / 146097 };
+    doe: int64 <- z - era * 146097;
+    yoe: int64 <- (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy: int64 <- doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp: int64 <- (5 * doy + 2) / 153;
+    day: int64 <- doy - (153 * mp + 2) / 5 + 1;
+    month: int64 <- case mp < 10 of { true -> mp + 3; false -> mp - 9 };
+    year: int64 <- yoe + era * 400 + case month <= 2 of { true -> 1; false -> 0 };
+    date: string <- concat(concat(concat(decimal(year), "-"), concat(two(month), "-")), two(day));
+    clock: string <- concat(concat(two(rest / 3600), ":"), two((rest % 3600) / 60));
+    concat(concat(date, " "), clock)
+}
+
+fn say(s: string) -> atom {
+    sequence proc[device_io]
+        o: atom <- println(s)
+    produces
+        pure o
+    end
+}
+
+// ---- the listing ----------------------------------------------------------------------------
+
+fn shown(e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, all: boolean) -> boolean {
+    all or not path_fs@is_hidden(e.name)
+}
+
+fn owner(e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }) -> string {
+    case length_bytes(e.user) == 0 of { true -> decimal(e.uid); false -> e.user }
+}
+
+fn group(e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }) -> string {
+    case length_bytes(e.group) == 0 of { true -> decimal(e.gid); false -> e.group }
+}
+
+fn max(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+// The column widths of the shown entries: { links, user, group, size }.
+fn widths(es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)], all: boolean, w: { links: int64, user: int64, group: int64, size: int64 }) -> { links: int64, user: int64, group: int64, size: int64 } {
+    case es of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] -> w;
+        [e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]] -> case shown(e, all) of {
+            true -> widths(t, all, {
+                links: max(w.links, length_bytes(decimal(e.links))),
+                user: max(w.user, length_chars(owner(e))),
+                group: max(w.group, length_chars(group(e))),
+                size: max(w.size, length_bytes(decimal(e.size)))
+            });
+            false -> widths(t, all, w)
+        }
+    }
+}
+
+fn line(e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, w: { links: int64, user: int64, group: int64, size: int64 }) -> string {
+    left: string <- concat(concat(path_fs@mode_string(e.kind, e.mode), " "), pad_left(decimal(e.links), w.links));
+    who: string <- concat(concat(" ", pad_right(owner(e), w.user)), concat("  ", pad_right(group(e), w.group)));
+    size: string <- concat("  ", pad_left(decimal(e.size), w.size));
+    name: string <- case e.kind == :symlink of {
+        true -> concat(concat(e.name, " -> "), e.target);
+        false -> e.name
+    };
+    concat(concat(concat(left, who), concat(size, concat(" ", timestamp(e.modified)))), concat(" ", name))
+}
+
+fn print_all(es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)], all: boolean, w: { links: int64, user: int64, group: int64, size: int64 }) -> int64 {
+    case es of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] -> 0;
+        [e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]] -> case shown(e, all) of {
+            true -> {
+                _: atom <- say(line(e, w));
+                1 + print_all(t, all, w)
+            };
+            false -> print_all(t, all, w)
+        }
+    }
+}
+
+// Prints a decoded :list_info reply; the exit status: 2 when listed, 1 on an error.
+fn show(r: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string }, folder: string, all: boolean) -> int64 {
+    case r.ok of {
+        false -> {
+            _: atom <- say(concat(concat(concat("ls: ", folder), ": "), r.error_text));
+            1
+        };
+        true -> {
+            es: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- path_fs@entries(r.body);
+            w: { links: int64, user: int64, group: int64, size: int64 } <- widths(es, all, { links: 1, user: 1, group: 1, size: 1 });
+            _n: int64 <- print_all(es, all, w);
+            2
+        }
+    }
+}
+
+fn finish(code: int64) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_exit(code)
+    produces
+        pure r
+    end
+}
+
+// ---- the actor that asks and prints ---------------------------------------------------------
+
+// The reply's bytes come from the C wrapper, so they are external-danger-touched: they are
+// re-created here, in the handler that receives them, before anything reads them (SPEC.md §5.3).
+fn lister(msg: (:path_reply, string), state: { folder: string, all: boolean }) -> (:no_reply, { folder: string, all: boolean }) {
+    case msg of {
+        (:path_reply, raw: string) -> {
+            sequence proc[transport]
+                rc: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 16777216 });
+                code: int64 <- case rc of {
+                    (:ok, text: string) -> show(path_fs@decode(text), state.folder, state.all);
+                    (:rejected, _why: atom) -> {
+                        _: atom <- say("ls: reply too large");
+                        1
+                    }
+                };
+                _: boolean <- finish(code)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+// ---- arguments ------------------------------------------------------------------------------
+
+fn has_flag(args: List[string, mem(normal)], flag: string) -> boolean {
+    case args of {
+        []: List[string, mem(normal)] -> false;
+        [h: string, t: List[string, mem(normal)]] -> h == flag or has_flag(t, flag)
+    }
+}
+
+// The first argument that is not a flag, normalized; "." when there is none.
+fn folder_of(args: List[string, mem(normal)]) -> string {
+    case args of {
+        []: List[string, mem(normal)] -> ".";
+        [h: string, t: List[string, mem(normal)]] -> case starts_with(h, "-") of {
+            true -> folder_of(t);
+            false -> path@normalize(h)
+        }
+    }
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(_report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        args: List[string, mem(normal)] <- program_args();
+        folder: string <- folder_of(args);
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_path_fs@worker, :dangerous_path_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn({ folder: folder, all: has_flag(args, "-a") }, lister, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- path_fs@request(:list_info, me, 1, folder);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}

@@ -1,0 +1,327 @@
+// path: pure manipulation of POSIX path strings (SPEC.md §2). Nothing here touches the file
+// system: every function works on the text alone, byte by byte, so any bytes a file name may hold
+// (everything but '/' and NUL) pass through unchanged. The separator is '/'.
+
+export join/2;
+export join_all/1;
+export basename/1;
+export dirname/1;
+export extension/1;
+export stem/1;
+export with_extension/2;
+export is_absolute/1;
+export components/1;
+export normalize/1;
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn join3(a: string, b: string, c: string) -> string {
+    sequence proc[mem(normal), transport]
+        parts: List[string, mem(normal)] <- [a, b, c];
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+// The index of the last '/' before end (exclusive), or -1.
+fn last_slash(s: string, stop_at: int64) -> int64 {
+    case stop_at <= 0 of {
+        true -> 0 - 1;
+        false -> case at(s, stop_at - 1) == 47 of {
+            true -> stop_at - 1;
+            false -> last_slash(s, stop_at - 1)
+        }
+    }
+}
+
+// The length of s without its trailing slashes, but never less than 1 when s starts with '/'.
+fn trimmed_end(s: string, stop_at: int64) -> int64 {
+    case stop_at <= 1 of {
+        true -> stop_at;
+        false -> case at(s, stop_at - 1) == 47 of {
+            true -> trimmed_end(s, stop_at - 1);
+            false -> stop_at
+        }
+    }
+}
+
+// The end of the run of slashes ending at end (exclusive), going left: the index of its first '/'.
+fn slash_run_start(s: string, stop_at: int64) -> int64 {
+    case stop_at <= 0 of {
+        true -> 0;
+        false -> case at(s, stop_at - 1) == 47 of {
+            true -> slash_run_start(s, stop_at - 1);
+            false -> stop_at
+        }
+    }
+}
+
+// ---- joining --------------------------------------------------------------------------------
+
+// b appended to a with one '/' between them. When b is absolute it is the result, as in a shell
+// (join("/usr", "/etc") is "/etc"). An empty a gives b; an empty b gives a with a trailing '/'
+// added when it has none ("" stays "").
+fn join(a: string, b: string) -> string {
+    case is_absolute(b) or length_bytes(a) == 0 of {
+        true -> b;
+        false -> case ends_with(a, "/") of {
+            true -> concat(a, b);
+            false -> join3(a, "/", b)
+        }
+    }
+}
+
+fn join_from(acc: string, parts: List[string, mem(normal)]) -> string {
+    case parts of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> join_from(join(acc, h), t)
+    }
+}
+
+// The parts joined left to right with join/2. An empty list gives "".
+fn join_all(parts: List[string, mem(normal)]) -> string {
+    join_from("", parts)
+}
+
+// ---- parts of a path ------------------------------------------------------------------------
+
+fn is_absolute(p: string) -> boolean {
+    starts_with(p, "/")
+}
+
+// The last component, trailing slashes ignored, as basename(1) gives it: "/usr/lib/" -> "lib",
+// "/" -> "/", "" -> "".
+fn basename(p: string) -> string {
+    n: int64 <- length_bytes(p);
+    case n == 0 of {
+        true -> "";
+        false -> {
+            stop_at: int64 <- trimmed_end(p, n);
+            case stop_at == 1 and at(p, 0) == 47 of {
+                true -> "/";
+                false -> slice(p, last_slash(p, stop_at) + 1, stop_at)
+            }
+        }
+    }
+}
+
+// Everything before the last component, as dirname(1) gives it: "/usr/lib" -> "/usr",
+// "lib" -> ".", "/usr" -> "/", "/" -> "/", "a/b/" -> "a", "" -> ".".
+fn dirname(p: string) -> string {
+    n: int64 <- length_bytes(p);
+    case n == 0 of {
+        true -> ".";
+        false -> {
+            stop_at: int64 <- trimmed_end(p, n);
+            slash: int64 <- last_slash(p, stop_at);
+            case slash < 0 of {
+                true -> ".";
+                false -> {
+                    stop: int64 <- slash_run_start(p, slash + 1);
+                    case stop == 0 of {
+                        true -> "/";
+                        false -> slice(p, 0, stop)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The index of the last '.' in s before end that is not at position 0, or -1.
+fn last_dot(s: string, stop_at: int64) -> int64 {
+    case stop_at <= 1 of {
+        true -> 0 - 1;
+        false -> case at(s, stop_at - 1) == 46 of {
+            true -> stop_at - 1;
+            false -> last_dot(s, stop_at - 1)
+        }
+    }
+}
+
+// The extension of the last component, with its dot: "a/report.tar.gz" -> ".gz". A name with no
+// dot, a name that only starts with one (".profile"), "." and ".." have none: "".
+fn extension(p: string) -> string {
+    name: string <- basename(p);
+    n: int64 <- length_bytes(name);
+    dot: int64 <- last_dot(name, n);
+    case dot < 0 or name == ".." of {
+        true -> "";
+        false -> slice(name, dot, n)
+    }
+}
+
+// The last component without its extension: "a/report.tar.gz" -> "report.tar", ".profile" ->
+// ".profile".
+fn stem(p: string) -> string {
+    name: string <- basename(p);
+    ext: string <- extension(p);
+    slice(name, 0, length_bytes(name) - length_bytes(ext))
+}
+
+// p with the extension of its last component replaced by ext (give it with its dot, or "" to
+// remove the extension). Trailing slashes are dropped: with_extension("a/b.txt", ".md") is
+// "a/b.md". A path with no last component ("", "/") is returned unchanged.
+fn with_extension(p: string, ext: string) -> string {
+    name: string <- basename(p);
+    case length_bytes(name) == 0 or name == "/" or name == "." or name == ".." of {
+        true -> p;
+        false -> {
+            base: string <- concat(stem(p), ext);
+            dir: string <- dirname(p);
+            case dir == "." and starts_with(p, "./") == false of {
+                true -> base;
+                false -> join(dir, base)
+            }
+        }
+    }
+}
+
+// ---- components -----------------------------------------------------------------------------
+
+// The index of the next '/' at or after i, or n.
+fn next_slash(s: string, i: int64, n: int64) -> int64 {
+    case i >= n of {
+        true -> n;
+        false -> case at(s, i) == 47 of {
+            true -> i;
+            false -> next_slash(s, i + 1, n)
+        }
+    }
+}
+
+// The components of s from i, newest first onto acc, leaving out empty ones and ".".
+fn split_from(s: string, i: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            j: int64 <- next_slash(s, i, n);
+            part: string <- slice(s, i, j);
+            case length_bytes(part) == 0 or part == "." of {
+                true -> split_from(s, j + 1, n, acc);
+                false -> {
+                    sequence proc[mem(normal)]
+                        more: List[string, mem(normal)] <- prepend[string, mem(normal)](part, acc)
+                    produces
+                        pure split_from(s, j + 1, n, more)
+                    end
+                }
+            }
+        }
+    }
+}
+
+fn reverse_onto(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](h, acc)
+            produces
+                pure reverse_onto(t, more)
+            end
+        }
+    }
+}
+
+fn no_parts() -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// The components of p in order. An absolute path starts with "/"; empty components and "." are
+// left out; ".." is kept. "/usr//./lib/" -> ["/", "usr", "lib"], "a/../b" -> ["a", "..", "b"].
+fn components(p: string) -> List[string, mem(normal)] {
+    backwards: List[string, mem(normal)] <- split_from(p, 0, length_bytes(p), no_parts());
+    forwards: List[string, mem(normal)] <- reverse_onto(backwards, no_parts());
+    case is_absolute(p) of {
+        true -> {
+            sequence proc[mem(normal)]
+                out: List[string, mem(normal)] <- prepend[string, mem(normal)]("/", forwards)
+            produces
+                pure out
+            end
+        };
+        false -> forwards
+    }
+}
+
+// ---- normalizing ----------------------------------------------------------------------------
+
+// Resolves ".." against the stack of kept components (newest first).
+fn resolve(parts: List[string, mem(normal)], stack: List[string, mem(normal)], absolute: boolean) -> List[string, mem(normal)] {
+    case parts of {
+        []: List[string, mem(normal)] -> stack;
+        [h: string, t: List[string, mem(normal)]] -> case h == ".." of {
+            true -> case stack of {
+                []: List[string, mem(normal)] -> case absolute of {
+                    true -> resolve(t, stack, absolute);
+                    false -> resolve(t, push(h, stack), absolute)
+                };
+                [top: string, below: List[string, mem(normal)]] -> case top == ".." of {
+                    true -> resolve(t, push(h, stack), absolute);
+                    false -> resolve(t, below, absolute)
+                }
+            };
+            false -> resolve(t, push(h, stack), absolute)
+        }
+    }
+}
+
+fn push(s: string, stack: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[string, mem(normal)] <- prepend[string, mem(normal)](s, stack)
+    produces
+        pure out
+    end
+}
+
+// The kept components (newest first) joined with '/', oldest first.
+fn join_stack(stack: List[string, mem(normal)], acc: string) -> string {
+    case stack of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> case length_bytes(acc) == 0 of {
+            true -> join_stack(t, h);
+            false -> join_stack(t, join3(h, "/", acc))
+        }
+    }
+}
+
+// p with repeated slashes, "." components and trailing slashes removed and each ".." resolved
+// against the component before it, lexically (symbolic links are not followed; use :real_path
+// for that). ".." at the root is dropped; leading ".." of a relative path are kept. An empty
+// result is "." (or "/" for an absolute path). "/usr//lib/../bin/" -> "/usr/bin",
+// "a/./b/../../.." -> "..", "" -> ".".
+fn normalize(p: string) -> string {
+    absolute: boolean <- is_absolute(p);
+    parts: List[string, mem(normal)] <- reverse_onto(split_from(p, 0, length_bytes(p), no_parts()), no_parts());
+    kept: List[string, mem(normal)] <- resolve(parts, no_parts(), absolute);
+    body: string <- join_stack(kept, "");
+    case absolute of {
+        true -> concat("/", body);
+        false -> case length_bytes(body) == 0 of {
+            true -> ".";
+            false -> body
+        }
+    }
+}

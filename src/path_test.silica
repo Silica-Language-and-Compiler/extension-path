@@ -1,0 +1,111 @@
+// Tests for path. `silica test src` runs every *_test.silica under src/; a test passes when its
+// main returns :ok.
+
+use path;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn eq(name: string, got: string, want: string) -> boolean {
+    case got == want of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- print(name);
+                _: atom <- print(": got \"");
+                _: atom <- print(got);
+                _: atom <- print("\" want \"");
+                _: atom <- print(want);
+                _: atom <- println("\"")
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn three(a: string, b: string, c: string) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[string, mem(normal)] <- [a, b, c]
+    produces
+        pure out
+    end
+}
+
+// The components joined with '|', to compare a list in one string.
+fn bars(xs: List[string, mem(normal)], acc: string) -> string {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> case length_bytes(acc) == 0 of {
+            true -> bars(t, h);
+            false -> bars(t, concat(concat(acc, "|"), h))
+        }
+    }
+}
+
+fn main() -> atom {
+    j1: boolean <- eq("join", path@join("usr", "lib"), "usr/lib");
+    j2: boolean <- eq("join slash", path@join("/usr/", "lib"), "/usr/lib");
+    j3: boolean <- eq("join absolute", path@join("/usr", "/etc"), "/etc");
+    j4: boolean <- eq("join empty a", path@join("", "lib"), "lib");
+    j5: boolean <- eq("join empty b", path@join("usr", ""), "usr/");
+    j6: boolean <- eq("join_all", path@join_all(three("/home", "me", "notes.txt")), "/home/me/notes.txt");
+
+    b1: boolean <- eq("basename", path@basename("/usr/lib/libc.so"), "libc.so");
+    b2: boolean <- eq("basename trailing", path@basename("/usr/lib/"), "lib");
+    b3: boolean <- eq("basename root", path@basename("/"), "/");
+    b4: boolean <- eq("basename plain", path@basename("file"), "file");
+    b5: boolean <- eq("basename empty", path@basename(""), "");
+
+    d1: boolean <- eq("dirname", path@dirname("/usr/lib/libc.so"), "/usr/lib");
+    d2: boolean <- eq("dirname top", path@dirname("/usr"), "/");
+    d3: boolean <- eq("dirname plain", path@dirname("file"), ".");
+    d4: boolean <- eq("dirname root", path@dirname("/"), "/");
+    d5: boolean <- eq("dirname trailing", path@dirname("a/b/"), "a");
+    d6: boolean <- eq("dirname doubled", path@dirname("a//b"), "a");
+    d7: boolean <- eq("dirname empty", path@dirname(""), ".");
+
+    e1: boolean <- eq("extension", path@extension("a/report.tar.gz"), ".gz");
+    e2: boolean <- eq("extension dotfile", path@extension(".profile"), "");
+    e3: boolean <- eq("extension none", path@extension("Makefile"), "");
+    e4: boolean <- eq("extension dotdot", path@extension(".."), "");
+    e5: boolean <- eq("stem", path@stem("a/report.tar.gz"), "report.tar");
+    e6: boolean <- eq("stem dotfile", path@stem(".profile"), ".profile");
+    e7: boolean <- eq("with_extension", path@with_extension("a/b.txt", ".md"), "a/b.md");
+    e8: boolean <- eq("with_extension remove", path@with_extension("b.txt", ""), "b");
+    e9: boolean <- eq("with_extension add", path@with_extension("/x/notes", ".txt"), "/x/notes.txt");
+
+    a1: boolean <- check("is_absolute", path@is_absolute("/a") and not path@is_absolute("a"));
+
+    c1: boolean <- eq("components", bars(path@components("/usr//./lib/"), ""), "/|usr|lib");
+    c2: boolean <- eq("components relative", bars(path@components("a/../b"), ""), "a|..|b");
+
+    n1: boolean <- eq("normalize", path@normalize("/usr//lib/../bin/"), "/usr/bin");
+    n2: boolean <- eq("normalize up", path@normalize("a/./b/../../.."), "..");
+    n3: boolean <- eq("normalize empty", path@normalize(""), ".");
+    n4: boolean <- eq("normalize root", path@normalize("/../.."), "/");
+    n5: boolean <- eq("normalize dot", path@normalize("./"), ".");
+    n6: boolean <- eq("normalize keeps leading ..", path@normalize("../../x/./y"), "../../x/y");
+
+    joins: boolean <- j1 and j2 and j3 and j4 and j5 and j6;
+    bases: boolean <- b1 and b2 and b3 and b4 and b5;
+    dirs: boolean <- d1 and d2 and d3 and d4 and d5 and d6 and d7;
+    exts: boolean <- e1 and e2 and e3 and e4 and e5 and e6 and e7 and e8 and e9;
+    rest: boolean <- a1 and c1 and c2 and n1 and n2 and n3 and n4 and n5 and n6;
+    case joins and bases and dirs and exts and rest of {
+        true -> :ok;
+        false -> :fail
+    }
+}

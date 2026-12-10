@@ -1,0 +1,407 @@
+// path_fs: the client side of extension-path's file-system queries. It is pure Silica: it sends
+// requests to the FFI worker (dangerous_path_fs@worker) and decodes the worker's reply once the
+// program has re-created it (SPEC.md §3).
+//
+// A reply arrives as (:path_reply, raw) with raw external-danger-touched. The receiving handler
+// re-creates it, then decodes it here:
+//
+//     r: (:ok, string) | (:rejected, atom) <- recreate(raw, { max_bytes: 16777216 });
+//
+// THE REPLY is a run of fields, each <decimal length>:<bytes>: a header of six (id, op, tag,
+// value, error_code, error_text), then the payload of the op (SPEC.md §3.4).
+
+export request/4;
+export decode/1;
+export names/1;
+export entries/1;
+export entry/1;
+export text/1;
+export mode_string/2;
+export kind_letter/1;
+export is_hidden/1;
+
+// ---- requests -------------------------------------------------------------------------------
+
+// Asks the worker, registered as :dangerous_path_worker (SPEC.md §3.1), to run op on arg; the
+// reply goes to reply_to as (:path_reply, raw) and carries id back. op is one of :list
+// :list_info :info :info_follow :exists :real_path :read_link :cwd :home :user_name :group_name
+// (an unknown op is answered with an error). true when the request was queued; false when no
+// worker is registered.
+fn request(op: atom, reply_to: actor_ref, id: int64, arg: string) -> boolean {
+    sequence proc[concurrency]
+        r: boolean <- cast_dangerous_registered(:dangerous_path_worker, (:path_request, op, reply_to, id, arg) impl ActorMessage {})
+    produces
+        pure r
+    end
+}
+
+// ---- bytes ----------------------------------------------------------------------------------
+
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+fn is_digit(b: int64) -> boolean {
+    b >= 48 and b <= 57
+}
+
+// The decimal length at s[pos..] up to its ':', and where the bytes start; (-1, -1) when malformed.
+fn length_at(s: string, pos: int64, n: int64, acc: int64, digits: int64) -> (int64, int64) {
+    case pos >= n of {
+        true -> (0 - 1, 0 - 1);
+        false -> {
+            b: int64 <- at(s, pos);
+            case b == 58 of {
+                true -> case digits == 0 of {
+                    true -> (0 - 1, 0 - 1);
+                    false -> (acc, pos + 1)
+                };
+                false -> case is_digit(b) and digits < 18 of {
+                    true -> length_at(s, pos + 1, n, acc * 10 + (b - 48), digits + 1);
+                    false -> (0 - 1, 0 - 1)
+                }
+            }
+        }
+    }
+}
+
+// The field at pos and the position after it; ("", -1) when the field is malformed or cut short.
+fn field(s: string, pos: int64) -> (string, int64) {
+    n: int64 <- length_bytes(s);
+    case pos < 0 of {
+        true -> ("", 0 - 1);
+        false -> {
+            lp: (int64, int64) <- length_at(s, pos, n, 0, 0);
+            (len: int64, start: int64) <- lp;
+            case len < 0 or start + len > n of {
+                true -> ("", 0 - 1);
+                false -> (slice(s, start, start + len), start + len)
+            }
+        }
+    }
+}
+
+fn digits_value(s: string, i: int64, n: int64, acc: int64) -> int64 {
+    case i >= n of {
+        true -> acc;
+        false -> {
+            b: int64 <- at(s, i);
+            case is_digit(b) of {
+                true -> digits_value(s, i + 1, n, acc * 10 + (b - 48));
+                false -> acc
+            }
+        }
+    }
+}
+
+// A decimal field as int64 (an optional leading '-'); 0 for an empty field.
+fn to_int(s: string) -> int64 {
+    n: int64 <- length_bytes(s);
+    case n == 0 of {
+        true -> 0;
+        false -> case at(s, 0) == 45 of {
+            true -> 0 - digits_value(s, 1, n, 0);
+            false -> digits_value(s, 0, n, 0)
+        }
+    }
+}
+
+// The integer field at pos and the position after it.
+fn int_field(s: string, pos: int64) -> (int64, int64) {
+    f: (string, int64) <- field(s, pos);
+    (t: string, next: int64) <- f;
+    (to_int(t), next)
+}
+
+// ---- the reply ------------------------------------------------------------------------------
+
+fn op_name(code: int64) -> atom {
+    case code of {
+        1 -> :list;
+        2 -> :list_info;
+        3 -> :info;
+        4 -> :info_follow;
+        5 -> :exists;
+        6 -> :real_path;
+        7 -> :read_link;
+        8 -> :cwd;
+        9 -> :home;
+        10 -> :user_name;
+        11 -> :group_name;
+        _: int64 -> :unknown
+    }
+}
+
+fn bad_reply() -> { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } {
+    { id: 0 - 1, op: :unknown, ok: false, error_code: 0 - 1, error_text: "malformed reply", value: 0, body: "" }
+}
+
+// The header of a re-created reply, and its payload as body. A reply that does not decode gives
+// id -1, ok false, error_code -1.
+fn decode(raw: string) -> { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } {
+    f1: (int64, int64) <- int_field(raw, 0);
+    (id: int64, p1: int64) <- f1;
+    f2: (int64, int64) <- int_field(raw, p1);
+    (op: int64, p2: int64) <- f2;
+    f3: (int64, int64) <- int_field(raw, p2);
+    (tag: int64, p3: int64) <- f3;
+    f4: (int64, int64) <- int_field(raw, p3);
+    (value: int64, p4: int64) <- f4;
+    f5: (int64, int64) <- int_field(raw, p4);
+    (err: int64, p5: int64) <- f5;
+    f6: (string, int64) <- field(raw, p5);
+    (err_text: string, p6: int64) <- f6;
+    case p6 < 0 of {
+        true -> bad_reply();
+        false -> {
+            id: id,
+            op: op_name(op),
+            ok: tag == 0,
+            error_code: err,
+            error_text: err_text,
+            value: value,
+            body: slice(raw, p6, length_bytes(raw))
+        }
+    }
+}
+
+// ---- payloads -------------------------------------------------------------------------------
+
+fn reverse_names(xs: List[string, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[string, mem(normal)] -> acc;
+        [h: string, t: List[string, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](h, acc)
+            produces
+                pure reverse_names(t, more)
+            end
+        }
+    }
+}
+
+fn reverse_entries(xs: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)], acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] {
+    case xs of {
+        []: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] -> acc;
+        [h: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, t: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- prepend[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)](h, acc)
+            produces
+                pure reverse_entries(t, more)
+            end
+        }
+    }
+}
+
+fn names_from(body: string, pos: int64, n: int64, acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case pos < 0 or pos >= n of {
+        true -> acc;
+        false -> {
+            f: (string, int64) <- field(body, pos);
+            (name: string, next: int64) <- f;
+            case next < 0 of {
+                true -> acc;
+                false -> {
+                    sequence proc[mem(normal)]
+                        more: List[string, mem(normal)] <- prepend[string, mem(normal)](name, acc)
+                    produces
+                        pure names_from(body, next, n, more)
+                    end
+                }
+            }
+        }
+    }
+}
+
+// The names of a :list reply, in the order sent (sorted by byte order).
+fn names(body: string) -> List[string, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]();
+        backwards: List[string, mem(normal)] <- names_from(body, 0, length_bytes(body), none);
+        out: List[string, mem(normal)] <- reverse_names(backwards, none)
+    produces
+        pure out
+    end
+}
+
+// The kind atom of a kind letter.
+fn kind_of(letter: string) -> atom {
+    case letter == "f" of {
+        true -> :file;
+        false -> case letter == "d" of {
+            true -> :dir;
+            false -> case letter == "l" of {
+                true -> :symlink;
+                false -> case letter == "p" of {
+                    true -> :fifo;
+                    false -> case letter == "s" of {
+                        true -> :socket;
+                        false -> case letter == "c" of {
+                            true -> :char_device;
+                            false -> case letter == "b" of {
+                                true -> :block_device;
+                                false -> :unknown
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The letter ls -l shows for a kind: - d l p s c b, and ? for :unknown.
+fn kind_letter(kind: atom) -> string {
+    case kind of {
+        :file -> "-";
+        :dir -> "d";
+        :symlink -> "l";
+        :fifo -> "p";
+        :socket -> "s";
+        :char_device -> "c";
+        :block_device -> "b";
+        _: atom -> "?"
+    }
+}
+
+fn empty_entry() -> { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string } {
+    { name: "", kind: :unknown, mode: 0, size: 0, links: 0, uid: 0, gid: 0, user: "", group: "", modified: 0, accessed: 0, changed: 0, inode: 0, blocks: 0, target: "" }
+}
+
+// The entry at pos and the position after it; (empty entry, -1) when it is malformed.
+fn entry_at(s: string, pos: int64) -> ({ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, int64) {
+    a1: (string, int64) <- field(s, pos);
+    (name: string, p1: int64) <- a1;
+    a2: (string, int64) <- field(s, p1);
+    (kind: string, p2: int64) <- a2;
+    a3: (int64, int64) <- int_field(s, p2);
+    (mode: int64, p3: int64) <- a3;
+    a4: (int64, int64) <- int_field(s, p3);
+    (size: int64, p4: int64) <- a4;
+    a5: (int64, int64) <- int_field(s, p4);
+    (links: int64, p5: int64) <- a5;
+    a6: (int64, int64) <- int_field(s, p5);
+    (uid: int64, p6: int64) <- a6;
+    a7: (int64, int64) <- int_field(s, p6);
+    (gid: int64, p7: int64) <- a7;
+    a8: (string, int64) <- field(s, p7);
+    (user: string, p8: int64) <- a8;
+    a9: (string, int64) <- field(s, p8);
+    (group: string, p9: int64) <- a9;
+    a10: (int64, int64) <- int_field(s, p9);
+    (modified: int64, p10: int64) <- a10;
+    a11: (int64, int64) <- int_field(s, p10);
+    (accessed: int64, p11: int64) <- a11;
+    a12: (int64, int64) <- int_field(s, p11);
+    (changed: int64, p12: int64) <- a12;
+    a13: (int64, int64) <- int_field(s, p12);
+    (inode: int64, p13: int64) <- a13;
+    a14: (int64, int64) <- int_field(s, p13);
+    (blocks: int64, p14: int64) <- a14;
+    a15: (string, int64) <- field(s, p14);
+    (target: string, p15: int64) <- a15;
+    case p15 < 0 of {
+        true -> (empty_entry(), 0 - 1);
+        false -> ({ name: name, kind: kind_of(kind), mode: mode, size: size, links: links, uid: uid, gid: gid, user: user, group: group, modified: modified, accessed: accessed, changed: changed, inode: inode, blocks: blocks, target: target }, p15)
+    }
+}
+
+fn entries_from(body: string, pos: int64, n: int64, acc: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] {
+    case pos < 0 or pos >= n of {
+        true -> acc;
+        false -> {
+            got: ({ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, int64) <- entry_at(body, pos);
+            (e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, next: int64) <- got;
+            case next < 0 of {
+                true -> acc;
+                false -> {
+                    sequence proc[mem(normal)]
+                        more: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- prepend[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)](e, acc)
+                    produces
+                        pure entries_from(body, next, n, more)
+                    end
+                }
+            }
+        }
+    }
+}
+
+// The entries of a :list_info reply, sorted by name (byte order).
+fn entries(body: string) -> List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- empty[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)]();
+        backwards: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- entries_from(body, 0, length_bytes(body), none);
+        out: List[{ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, mem(normal)] <- reverse_entries(backwards, none)
+    produces
+        pure out
+    end
+}
+
+// The one entry of an :info or :info_follow reply (its name is the path asked about). An empty
+// or malformed body gives an entry of kind :unknown with every number 0.
+fn entry(body: string) -> { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string } {
+    got: ({ name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, int64) <- entry_at(body, 0);
+    (e: { name: string, kind: atom, mode: int64, size: int64, links: int64, uid: int64, gid: int64, user: string, group: string, modified: int64, accessed: int64, changed: int64, inode: int64, blocks: int64, target: string }, _next: int64) <- got;
+    e
+}
+
+// The one text field of a :real_path, :read_link, :cwd, :home, :user_name or :group_name reply;
+// "" for an empty body.
+fn text(body: string) -> string {
+    f: (string, int64) <- field(body, 0);
+    (t: string, _next: int64) <- f;
+    t
+}
+
+// ---- presentation ---------------------------------------------------------------------------
+
+fn bit(mode: int64, mask: int64) -> boolean {
+    (mode / mask) % 2 == 1
+}
+
+fn perm(mode: int64, mask: int64, letter: string) -> string {
+    case bit(mode, mask) of {
+        true -> letter;
+        false -> "-"
+    }
+}
+
+// The execute column, with setuid / setgid / sticky shown as ls shows them (s S, t T).
+fn exec_col(mode: int64, xmask: int64, special: int64, on: string, off: string) -> string {
+    case bit(mode, special) of {
+        true -> case bit(mode, xmask) of { true -> on; false -> off };
+        false -> perm(mode, xmask, "x")
+    }
+}
+
+// The ten-letter mode of ls -l, for example "drwxr-xr-x" or "-rwsr-xr-x".
+fn mode_string(kind: atom, mode: int64) -> string {
+    sequence proc[mem(normal), transport]
+        parts: List[string, mem(normal)] <- [
+            kind_letter(kind),
+            perm(mode, 256, "r"), perm(mode, 128, "w"), exec_col(mode, 64, 2048, "s", "S"),
+            perm(mode, 32, "r"), perm(mode, 16, "w"), exec_col(mode, 8, 1024, "s", "S"),
+            perm(mode, 4, "r"), perm(mode, 2, "w"), exec_col(mode, 1, 512, "t", "T")
+        ];
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+// true when name starts with '.' (ls leaves such names out without -a).
+fn is_hidden(name: string) -> boolean {
+    starts_with(name, ".")
+}
