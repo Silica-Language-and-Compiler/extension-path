@@ -16,6 +16,10 @@ export names/1;
 export entries/1;
 export entry/1;
 export text/1;
+export number/1;
+export numbers/1;
+export decimal/1;
+export times_arg/1;
 export mode_string/2;
 export kind_letter/1;
 export is_hidden/1;
@@ -25,7 +29,7 @@ export is_hidden/1;
 // Asks the worker, registered as :dangerous_path_worker (SPEC.md §3.1), to run op on arg; the
 // reply goes to reply_to as (:path_reply, raw) and carries id back. op is one of :list
 // :list_info :info :info_follow :exists :real_path :read_link :cwd :home :user_name :group_name
-// (an unknown op is answered with an error). true when the request was queued; false when no
+// :terminal :utc_offsets (an unknown op is answered with an error). true when the request was queued; false when no
 // worker is registered.
 fn request(op: atom, reply_to: actor_ref, id: int64, arg: string) -> boolean {
     sequence proc[concurrency]
@@ -140,6 +144,8 @@ fn op_name(code: int64) -> atom {
         9 -> :home;
         10 -> :user_name;
         11 -> :group_name;
+        12 -> :terminal;
+        13 -> :utc_offsets;
         _: int64 -> :unknown
     }
 }
@@ -363,6 +369,119 @@ fn text(body: string) -> string {
     f: (string, int64) <- field(body, 0);
     (t: string, _next: int64) <- f;
     t
+}
+
+// The one number of a :terminal reply (the terminal's width in columns, 0 when unknown); 0 for an
+// empty body.
+fn number(body: string) -> int64 {
+    f: (int64, int64) <- int_field(body, 0);
+    (n: int64, _next: int64) <- f;
+    n
+}
+
+fn reverse_ints(xs: List[int64, mem(normal)], acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](h, acc)
+            produces
+                pure reverse_ints(t, more)
+            end
+        }
+    }
+}
+
+fn numbers_from(body: string, pos: int64, n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    case pos < 0 or pos >= n of {
+        true -> acc;
+        false -> {
+            f: (int64, int64) <- int_field(body, pos);
+            (v: int64, next: int64) <- f;
+            case next < 0 of {
+                true -> acc;
+                false -> {
+                    sequence proc[mem(normal)]
+                        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](v, acc)
+                    produces
+                        pure numbers_from(body, next, n, more)
+                    end
+                }
+            }
+        }
+    }
+}
+
+// The numbers of a :utc_offsets reply, in the order of the times asked about.
+fn numbers(body: string) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        backwards: List[int64, mem(normal)] <- numbers_from(body, 0, length_bytes(body), none);
+        out: List[int64, mem(normal)] <- reverse_ints(backwards, none)
+    produces
+        pure out
+    end
+}
+
+// ---- request arguments ----------------------------------------------------------------------
+
+fn digit_codes(n: int64, acc: List[int64, mem(normal)]) -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        more: List[int64, mem(normal)] <- prepend[int64, mem(normal)](48 + n % 10, acc)
+    produces
+        pure case n < 10 of {
+            true -> more;
+            false -> digit_codes(n / 10, more)
+        }
+    end
+}
+
+fn magnitude(n: int64) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
+        codes: List[int64, mem(normal)] <- digit_codes(n, none);
+        out: string <- bytes_of(codes)
+    produces
+        pure out
+    end
+}
+
+// n in decimal, with a leading '-' when negative: the argument :user_name and :group_name take,
+// and a building block of times_arg/1. The most negative int64 is out of range and gives "0".
+fn decimal(n: int64) -> string {
+    case n < 0 of {
+        true -> case 0 - n < 0 of {
+            true -> "0";
+            false -> concat("-", magnitude(0 - n))
+        };
+        false -> magnitude(n)
+    }
+}
+
+fn times_from(xs: List[int64, mem(normal)], acc: List[string, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                sep: List[string, mem(normal)] <- prepend[string, mem(normal)](" ", acc);
+                more: List[string, mem(normal)] <- prepend[string, mem(normal)](decimal(h), sep)
+            produces
+                pure times_from(t, more)
+            end
+        }
+    }
+}
+
+// The argument of :utc_offsets for these times (seconds since the epoch): "t1 t2 ...".
+fn times_arg(times: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        none: List[string, mem(normal)] <- empty[string, mem(normal)]();
+        backwards: List[string, mem(normal)] <- times_from(times, none);
+        parts: List[string, mem(normal)] <- reverse_names(backwards, none);
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
 }
 
 // ---- presentation ---------------------------------------------------------------------------

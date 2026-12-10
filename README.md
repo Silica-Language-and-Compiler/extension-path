@@ -7,7 +7,8 @@ Operating-system path tools for Silica, as an extension a project adds with `sil
 - **`path_fs`** + **`dangerous_path_fs`**: the file system: list a directory, read a file's or
   directory's metadata (kind, permissions, size, owner and group, times, inode, link target),
   check that a path exists, resolve the real path, read a link, and get the current directory,
-  the home directory and user/group names.
+  the home directory and user/group names, whether standard output is a terminal (and its
+  width), and the local time zone's offset from UTC at given times.
 
 Silica has no built-in for reading directories or file metadata yet, so the file-system half
 goes through a small C wrapper (`src/dangerous_exposure_source/path/silica_path.c`) run by an
@@ -17,10 +18,11 @@ the worker protocol, every function, the taint rules and the anti-patterns.
 ## Use it
 
 ```bash
-silica install path                     # into ./ext/path/
-mkdir -p dangerous_exposure_source      # let the build find the C wrapper (SPEC.md §1.4.2)
-ln -s ../ext/path/dangerous_exposure_source/path dangerous_exposure_source/path
+silica install path                     # into ./ext/path/, C wrapper included
 ```
+
+The `silica` CLI finds the C wrapper in `ext/path/` and builds it with your program, so there is
+nothing else to set up (SPEC.md §1.4.2 has what to do with an older CLI).
 
 ```silica
 use path;

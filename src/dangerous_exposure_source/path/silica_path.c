@@ -49,6 +49,13 @@
      home         one field: $HOME, or the home directory of the current user
      user_name    one field: the login name of user id <path> ("" when unknown)
      group_name   one field: the name of group id <path> ("" when unknown)
+     terminal     one field: the width in columns of the terminal on file descriptor <path>
+                  (decimal; "" means 1, standard output): the window size when it is a
+                  terminal, else $COLUMNS when that is a positive number, else 0. value is 1
+                  when the descriptor is a terminal and 0 when not
+     utc_offsets  one field per time in <path> (decimal seconds since the epoch, separated by
+                  spaces): the local time zone's offset from UTC at that time, in seconds east
+                  of UTC (daylight saving time included). value is the number of times
 
    The 15 fields of an entry, in order:
      name kind mode size links uid gid user group modified accessed changed inode blocks target
@@ -75,6 +82,8 @@
 #include <grp.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <time.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -91,7 +100,9 @@ enum {
     PATH_OP_CWD = 8,
     PATH_OP_HOME = 9,
     PATH_OP_USER_NAME = 10,
-    PATH_OP_GROUP_NAME = 11
+    PATH_OP_GROUP_NAME = 11,
+    PATH_OP_TERMINAL = 12,
+    PATH_OP_UTC_OFFSETS = 13
 };
 
 /* Wrapper-local error codes, beside errno values (which are all positive and small). */
@@ -333,6 +344,55 @@ static int64_t parse_id(const char *s, int *good) {
     return (int64_t)v;
 }
 
+/* The width of the terminal on fd: the window size, else $COLUMNS, else 0. */
+static int64_t terminal_columns(int fd, int is_tty) {
+    const char *env;
+    int good = 0;
+    int64_t n;
+    if (is_tty) {
+        struct winsize ws;
+        if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return (int64_t)ws.ws_col;
+    }
+    env = getenv("COLUMNS");
+    if (env == 0 || env[0] == 0) return 0;
+    n = parse_id(env, &good);
+    return (good && n > 0) ? n : 0;
+}
+
+static silica_path_tagged do_terminal(const char *arg) {
+    int good = 1;
+    int64_t fd = arg[0] == 0 ? 1 : parse_id(arg, &good);
+    int is_tty;
+    if (!good || fd > INT_MAX) return fail(EINVAL);
+    is_tty = isatty((int)fd) ? 1 : 0;
+    field_int(terminal_columns((int)fd, is_tty));
+    return ok(is_tty);
+}
+
+/* One offset per time in arg: decimal seconds (an optional '-') separated by spaces. */
+static silica_path_tagged do_utc_offsets(const char *arg) {
+    const char *s = arg;
+    int64_t count = 0;
+    tzset();
+    for (;;) {
+        char *end = 0;
+        long long secs;
+        time_t t;
+        struct tm tm;
+        while (*s == ' ') s++;
+        if (*s == 0) break;
+        errno = 0;
+        secs = strtoll(s, &end, 10);
+        if (errno != 0 || end == s || (*end != ' ' && *end != 0)) return fail(EINVAL);
+        t = (time_t)secs;
+        if (localtime_r(&t, &tm) == 0) return fail(errno ? errno : EINVAL);
+        field_int((int64_t)tm.tm_gmtoff);
+        count++;
+        s = end;
+    }
+    return ok(count);
+}
+
 static silica_path_tagged remember(int64_t op, silica_path_tagged r) {
     last_op = op;
     last_tag = r.tag;
@@ -410,6 +470,12 @@ silica_path_tagged silica_path_op(int64_t op, const uint8_t *path_ptr, uint64_t 
         r = ok(1);
         break;
     }
+    case PATH_OP_TERMINAL:
+        r = do_terminal(p);
+        break;
+    case PATH_OP_UTC_OFFSETS:
+        r = do_utc_offsets(p);
+        break;
     default:
         r = fail(SILICA_PATH_EBADOP);
         break;

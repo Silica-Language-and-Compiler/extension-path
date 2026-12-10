@@ -47,6 +47,36 @@ fn info_reply() -> string {
     "1:11:31:01:11:00:2:ln1:l3:4932:121:11:01:04:root5:wheel10:170000000010:170000000110:17000000023:9991:06:target"
 }
 
+fn sum(xs: List[int64, mem(normal)], acc: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> acc;
+        [h: int64, t: List[int64, mem(normal)]] -> sum(t, acc + h)
+    }
+}
+
+fn ints(xs: List[int64, mem(normal)], n: int64) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> n;
+        [_h: int64, t: List[int64, mem(normal)]] -> ints(t, n + 1)
+    }
+}
+
+fn three_times() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [0, 1700000000, 0 - 5]
+    produces
+        pure xs
+    end
+}
+
+fn no_times() -> List[int64, mem(normal)] {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+    produces
+        pure xs
+    end
+}
+
 fn main() -> atom {
     r1: { id: int64, op: atom, ok: boolean, error_code: int64, error_text: string, value: int64, body: string } <- path_fs@decode(list_reply());
     names: List[string, mem(normal)] <- path_fs@names(r1.body);
@@ -75,7 +105,15 @@ fn main() -> atom {
     h1: boolean <- check("is_hidden", path_fs@is_hidden(".git") and not path_fs@is_hidden("src"));
     k1: boolean <- check("kind_letter", path_fs@kind_letter(:fifo) == "p" and path_fs@kind_letter(:unknown) == "?");
 
-    case d1 and d2 and d3 and d4 and d5 and d6 and d7 and m1 and m2 and m3 and m4 and m5 and m6 and h1 and k1 of {
+    n1: boolean <- check("number", path_fs@number("3:120") == 120 and path_fs@number("") == 0);
+    offs: List[int64, mem(normal)] <- path_fs@numbers("4:36005:-18001:0");
+    n2: boolean <- check("numbers", ints(offs, 0) == 3 and sum(offs, 0) == 1800 and ints(path_fs@numbers(""), 0) == 0);
+    a1: boolean <- check("decimal", path_fs@decimal(0) == "0" and path_fs@decimal(1700000000) == "1700000000" and path_fs@decimal(0 - 42) == "-42");
+    ts: List[int64, mem(normal)] <- three_times();
+    none: List[int64, mem(normal)] <- no_times();
+    a2: boolean <- check("times_arg", path_fs@times_arg(ts) == " 0 1700000000 -5" and path_fs@times_arg(none) == "");
+
+    case n1 and n2 and a1 and a2 and d1 and d2 and d3 and d4 and d5 and d6 and d7 and m1 and m2 and m3 and m4 and m5 and m6 and h1 and k1 of {
         true -> :ok;
         false -> :fail
     }
