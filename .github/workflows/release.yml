@@ -1,7 +1,17 @@
 # Build, test and release this extension.
 #
-# Every pull request and every push to main runs the tests on each platform a Silica compiler is
-# released for. A push to main that passes them is published as a GitHub release:
+# Every pull request is linted and tested on each platform a Silica compiler is released for.
+# Every push to main is published as a GitHub release. The main branch ruleset only accepts
+# changes through pull requests, so a push to main is a pull request that was already linted and
+# tested here: the push run goes straight to packaging and the release instead of running lint
+# and test again. Run the workflow by hand (workflow_dispatch) to lint and test any branch.
+#
+#   lint     bash -n and shellcheck, and a package build (pull requests and manual runs)
+#   test     the tests, the package and the examples against it, on each platform (pull
+#            requests and manual runs)
+#   release  builds the zip and publishes the release (pushes to main)
+#
+# The release assets:
 #
 #   <name>.zip (+ .sha256)    the modules, SPEC.md, silica.bom, README.md and LICENSE, built by
 #                             tools/package.sh. `silica install <name>` unpacks it into a
@@ -34,6 +44,8 @@ concurrency:
 jobs:
   lint:
     name: Lint
+    # A push to main is a merged pull request that this workflow already checked.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -51,6 +63,7 @@ jobs:
   test:
     name: Test (${{ matrix.platform }})
     needs: lint
+    if: github.event_name != 'push'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -114,7 +127,7 @@ jobs:
 
   release:
     name: Release
-    needs: test
+    # No needs: lint and test ran on the pull request and are skipped on push.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -191,8 +204,8 @@ jobs:
           if [ -f dist/extension-template.zip ]; then
             assets+=(dist/extension-template.zip dist/extension-template.zip.sha256)
           fi
-          # Creates the tag at the commit that was tested. A tag made with GITHUB_TOKEN does not
-          # trigger another workflow run.
+          # Creates the tag at the merged commit. A tag made with GITHUB_TOKEN does not trigger
+          # another workflow run.
           gh release create "${tag}" "${assets[@]}" \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \

@@ -42,7 +42,7 @@ For the file system, spawn the worker once, ask with `path_fs@request`, and re-c
 | [`src/`](src) | The modules, the C wrapper and its sidecar under `dangerous_exposure_source/path/`, and the tests (`*_test.silica`, kept out of the release) |
 | [`examples/ls`](examples/ls) | `ls -l` in Silica, using the extension through `ext/`, the way its users will |
 | [`tools/package.sh`](tools/package.sh) | Builds the release zip from `silica.bom` |
-| [`.github/workflows/release.yml`](.github/workflows/release.yml) | Tests on every platform, then releases each merge into `main` |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml) | Tests each pull request on every platform, and releases each merge into `main` |
 
 ## Develop
 
@@ -61,8 +61,9 @@ compiler. The compiler prints warning W4001 for each FFI binding; that is expect
 
 ## Release
 
-Every merge into `main` that passes the tests is released by the
-[Build and release](.github/workflows/release.yml) workflow, as `vX.Y.Z`:
+Every merge into `main` is released by the [Build and release](.github/workflows/release.yml)
+workflow, as `vX.Y.Z`. `main` only accepts pull requests, and the same workflow lints and tests
+each one on every platform, so a merge is not tested again: it is packaged and released.
 
 - **`path.zip`**: the modules of `src/` (keeping their paths, without tests), the C
   wrapper and its sidecar, `SPEC.md`, `silica.bom` with the release version written in, and the
